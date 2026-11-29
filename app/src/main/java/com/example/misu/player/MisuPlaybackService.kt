@@ -1762,7 +1762,9 @@ class MisuSessionOrchestrator(
             try {
                 Thread.currentThread().priority = Thread.MAX_PRIORITY
                 while (isActive && SystemMonotonicClock.elapsedRealtimeNanos() < targetLocalMonotonicNanos) {
-                    Thread.onSpinWait()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Thread.onSpinWait() // API 33+; on older devices the loop just spins
+                    }
                 }
             } finally {
                 Thread.currentThread().priority = prevPriority
