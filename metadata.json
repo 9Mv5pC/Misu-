@@ -1,0 +1,6 @@
+{
+  "name": "Misu Player",
+  "description": "Host-Client Synchronized Android Music Player with Closed-Session PAKE/AEAD Security, Monotonic NTP Clock Sync, and Liquid Glass UI",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

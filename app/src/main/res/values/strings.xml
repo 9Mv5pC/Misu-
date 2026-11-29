@@ -1,0 +1,130 @@
+<resources>
+    <string name="app_name">Misu Player</string>
+    <string name="notification_channel_name">Misu Playback Sync</string>
+    <string name="notification_channel_desc">Synchronized local foreground audio playback</string>
+
+    <!-- Home Screen -->
+    <string name="home_subtitle">Synchronized local music across phones on the same Wi-Fi</string>
+    <string name="home_host_title">Host a session</string>
+    <string name="home_host_desc">Pick a local audio file and create a closed session container</string>
+    <string name="home_join_title">Join a session</string>
+    <string name="home_join_desc">Scan the host QR code or enter the 6-digit PIN to download and play in sync</string>
+    <string name="home_active_session_banner">Active Session (%1$s)</string>
+    <string name="home_open_player">Open Player</string>
+    <string name="home_debug_hint_toast">Tap %1$d more times to open Debug</string>
+
+    <!-- Host Screen -->
+    <string name="host_title">Host Session</string>
+    <string name="host_pick_song">Choose Local Audio File</string>
+    <string name="host_change_song">Change Audio File</string>
+    <string name="host_no_song_selected">No audio file selected yet. Pick a local audio file to begin.</string>
+    <string name="host_qr_title">Closed Session Pairing QR</string>
+    <string name="host_qr_expired">QR Expired</string>
+    <string name="host_qr_expires_in">Expires in %1$s</string>
+    <string name="host_qr_refresh">Refresh QR &amp; Secret</string>
+    <string name="host_pin_title">6-Digit SRP-6a PAKE PIN</string>
+    <string name="host_pin_copy">Copy PIN</string>
+    <string name="host_pin_copied">PIN copied to clipboard</string>
+    <string name="host_pin_voided">PIN locked after 3 failed attempts. Refresh QR to generate a new PIN.</string>
+    <string name="host_join_window_label">Allow new devices to join (Join Window)</string>
+    <string name="host_connected_devices">Connected Devices (%1$d/%2$d)</string>
+    <string name="host_no_devices">No devices connected yet. Ask guests to scan the QR code or enter the PIN.</string>
+    <string name="host_kick_button">Kick</string>
+    <string name="host_kick_confirm_title">Kick &amp; Ban Device?</string>
+    <string name="host_kick_confirm_msg">Remove %1$s from this session? Its public key will be revoked and the session key will rotate immediately.</string>
+    <string name="host_approval_dialog_title">Device Wants to Join</string>
+    <string name="host_approval_dialog_msg">%1$s requests access to your closed session. Confirm that both phones show this 4-digit SAS code:</string>
+    <string name="host_approve_action">Approve</string>
+    <string name="host_reject_action">Reject</string>
+    <string name="host_start_playing">Start Playing</string>
+    <string name="host_start_anyway">Start Anyway (Timeout Exceeded)</string>
+    <string name="host_waiting_for_ready">Waiting for all approved devices to verify download &amp; codec...</string>
+    <string name="host_wifi_bind_info">Bound strictly to Wi-Fi IP %1$s:%2$d (NSD ID: %3$s)</string>
+
+    <!-- Join Screen -->
+    <string name="join_title">Join Session</string>
+    <string name="join_scan_qr_tab">Scan QR Code</string>
+    <string name="join_manual_pin_tab">Enter IP &amp; PIN</string>
+    <string name="join_camera_permission_title">Camera Permission Required</string>
+    <string name="join_camera_permission_msg">Camera access is needed to scan the Host session QR code. You can also switch to manual PIN entry.</string>
+    <string name="join_grant_camera">Grant Camera Permission</string>
+    <string name="join_open_app_settings">Open App Settings</string>
+    <string name="join_discovered_hosts">Discovered NSD Sessions on Wi-Fi</string>
+    <string name="join_no_nsd_found">Scanning mDNS (_misuplayer._tcp)... If router client isolation is active, use the Host phone hotspot or enter IP manually.</string>
+    <string name="join_host_ip_label">Host Wi-Fi IP Address</string>
+    <string name="join_host_port_label">Control Port</string>
+    <string name="join_pin_label">6-Digit PIN</string>
+    <string name="join_connect_action">Verify &amp; Join with PAKE</string>
+    <string name="join_pin_locked_error">PIN locked by Host after 3 wrong attempts. Ask Host to refresh the QR code.</string>
+    <string name="join_step_connecting">1. Connecting to TLS 1.3 Host Socket</string>
+    <string name="join_step_verifying">2. Verifying PAKE / QR Challenge &amp; Waiting for Host SAS (%1$s)</string>
+    <string name="join_step_downloading">3. Downloading &amp; Verifying SHA-256 (%1$d%% • %2$s)</string>
+    <string name="join_step_ready">4. Codec &amp; ExoPlayer Verified — READY</string>
+    <string name="join_cancel_action">Cancel</string>
+
+    <!-- Player Screen -->
+    <string name="player_title">Now Playing</string>
+    <string name="player_unknown_artist">Local Audio File</string>
+    <string name="player_sync_synced">Synced (%1$d ms)</string>
+    <string name="player_sync_syncing">Syncing (%1$d ms • %2$sx)</string>
+    <string name="player_sync_out_of_sync">Out of Sync (%1$d ms)</string>
+    <string name="player_devices_chip">%1$d Devices</string>
+    <string name="player_client_disabled_notice">Playback controls are managed by the Host so all phones remain synchronized.</string>
+    <string name="player_volume_label">Device Volume</string>
+    <string name="player_end_session">End Session</string>
+    <string name="player_leave_session">Leave Session</string>
+    <string name="player_end_confirm_title">End Closed Session?</string>
+    <string name="player_end_confirm_msg">This will disconnect all devices, zero all session keys, stop the Wi-Fi server, and delete temporary audio caches.</string>
+    <string name="player_leave_confirm_title">Leave Session?</string>
+    <string name="player_leave_confirm_msg">Disconnect from the Host and delete the downloaded session audio cache?</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_latency_title">Audio Output Latency Offset</string>
+    <string name="settings_latency_desc">Adjusts local scheduled playback trigger time (-300 ms to +300 ms) to match your phone speaker hardware.</string>
+    <string name="settings_test_beep">Test Beep</string>
+    <string name="settings_theme_title">Theme</string>
+    <string name="settings_theme_system">System Default</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_keep_screen_on">Keep Screen On During Session</string>
+    <string name="settings_language_title">Language / ভাষা</string>
+    <string name="settings_battery_title">Battery Optimization &amp; Background Protection</string>
+    <string name="settings_battery_status_granted">Battery optimization exemption is active.</string>
+    <string name="settings_battery_status_needed">Allow unrestricted background usage so Android does not stop playback when the screen turns off.</string>
+    <string name="settings_open_battery_settings">Open Battery Optimization Settings</string>
+    <string name="settings_oem_help_title">OEM Background Survival Guide (Xiaomi / Oppo / Vivo / Samsung)</string>
+    <string name="settings_oem_xiaomi">Xiaomi (MIUI/HyperOS): App Info → Battery Saver → No restrictions, and enable Background Autostart.</string>
+    <string name="settings_oem_oppo">Oppo / Realme (ColorOS): App Info → Battery Usage → Allow background activity and Auto-launch.</string>
+    <string name="settings_oem_vivo">Vivo (FuntouchOS): iManager → App Manager → Autostart Manager → Enable Misu Player.</string>
+    <string name="settings_oem_samsung">Samsung (One UI): App Info → Battery → Select Unrestricted.</string>
+
+    <!-- Debug Screen -->
+    <string name="debug_title">Live Sync &amp; Security Debug</string>
+    <string name="debug_telemetry_header">Clock Sync &amp; Protocol State</string>
+    <string name="debug_state_label">Session Phase</string>
+    <string name="debug_role_label">Role</string>
+    <string name="debug_offset_label">Monotonic Clock Offset</string>
+    <string name="debug_rtt_label">Lowest Ping RTT</string>
+    <string name="debug_samples_label">Ping Samples</string>
+    <string name="debug_epoch_seq_label">Epoch / Sequence</string>
+    <string name="debug_speed_label">Playback Speed / Sync</string>
+    <string name="debug_force_resync">Run 15-Ping Clock Sync Now</string>
+    <string name="debug_devices_header">Per-Device Sync Error &amp; RTT</string>
+    <string name="debug_logs_header">Live Protocol &amp; Security Log (%1$d)</string>
+    <string name="debug_clock_offset">Monotonic Clock Offset: %1$.2f ms</string>
+    <string name="debug_min_rtt">Lowest Ping RTT: %1$.2f ms (%2$d samples)</string>
+    <string name="debug_state_epoch">State: %1$s • Role: %2$s • Epoch: %3$d • Seq: %4$d</string>
+    <string name="debug_resync_now">Run 15-Ping Clock Sync Now</string>
+    <string name="debug_live_logs">Live Protocol &amp; Security Log</string>
+    <string name="debug_clear_logs">Clear Log</string>
+
+    <!-- Common -->
+    <string name="common_confirm">Confirm</string>
+    <string name="common_cancel">Cancel</string>
+    <string name="common_retry">Retry</string>
+    <string name="common_back">Back</string>
+    <string name="cd_navigate_back">Navigate back</string>
+    <string name="cd_qr_code">Closed session pairing QR code</string>
+    <string name="cd_album_art">Track album artwork</string>
+</resources>

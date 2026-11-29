@@ -1,0 +1,417 @@
+package com.example.misu.model
+
+import androidx.compose.runtime.Immutable
+
+/**
+ * Pure Kotlin RFC 8259 JSON object encoder/decoder for flat protocol envelopes and QR payloads.
+ * Works identically on Android runtime and pure JVM unit tests without Android org.json stub exceptions.
+ */
+object MisuJsonCodec {
+    fun encodeStringMap(entries: List<Pair<String, Any>>): String {
+        val sb = StringBuilder("{")
+        entries.forEachIndexed { index, (k, v) ->
+            if (index > 0) sb.append(',')
+            sb.append('"').append(escapeJson(k)).append("\":")
+            when (v) {
+                is Number, is Boolean -> sb.append(v.toString())
+                else -> sb.append('"').append(escapeJson(v.toString())).append('"')
+            }
+        }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    fun decodeFlatObject(raw: String): Map<String, String> {
+        val s = raw.trim()
+        require(s.startsWith("{") && s.endsWith("}")) { "Invalid JSON object" }
+        val result = LinkedHashMap<String, String>()
+        var i = 1
+        val end = s.length - 1
+
+        fun skipWs() {
+            while (i < end && s[i].isWhitespace()) i++
+        }
+
+        fun readQuotedString(): String {
+            require(s[i] == '"') { "Expected '\"' at $i" }
+            i++
+            val sb = StringBuilder()
+            while (i < end) {
+                val c = s[i++]
+                if (c == '"') return sb.toString()
+                if (c == '\\' && i < end) {
+                    when (val esc = s[i++]) {
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        '/' -> sb.append('/')
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            val hex = s.substring(i, i + 4)
+                            sb.append(hex.toInt(16).toChar())
+                            i += 4
+                        }
+                        else -> sb.append(esc)
+                    }
+                } else {
+                    sb.append(c)
+                }
+            }
+            throw IllegalArgumentException("Unterminated JSON string")
+        }
+
+        fun readLiteralValue(): String {
+            val start = i
+            while (i < end && s[i] != ',' && !s[i].isWhitespace()) i++
+            return s.substring(start, i)
+        }
+
+        skipWs()
+        while (i < end) {
+            skipWs()
+            if (i >= end) break
+            val key = readQuotedString()
+            skipWs()
+            require(i < end && s[i] == ':') { "Expected ':' after key $key" }
+            i++
+            skipWs()
+            val value = if (i < end && s[i] == '"') {
+                readQuotedString()
+            } else {
+                readLiteralValue()
+            }
+            result[key] = value
+            skipWs()
+            if (i < end && s[i] == ',') {
+                i++
+            }
+        }
+        return result
+    }
+
+    private fun escapeJson(str: String): String {
+        val sb = StringBuilder(str.length + 8)
+        for (c in str) {
+            when (c) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+}
+
+/**
+ * Explicit State Machine phases (§5):
+ * Idle -> Pairing -> Loading -> Ready -> Playing/Paused -> Error
+ */
+enum class ProtocolPhase {
+    IDLE,
+    PAIRING,
+    LOADING,
+    READY,
+    PLAYING,
+    PAUSED,
+    ERROR
+}
+
+enum class SessionRole {
+    NONE,
+    HOST,
+    CLIENT
+}
+
+/**
+ * Protocol Message Types:
+ * HELLO, PAIR_*, LOAD, READY, PLAY, PAUSE, SEEK, SYNC_PING, SYNC_PONG,
+ * POSITION, STATE_SNAPSHOT, HEARTBEAT, KICK, KEY_ROTATE, ERROR
+ */
+enum class MessageType {
+    HELLO,
+    PAIR_QR_CHALLENGE,
+    PAIR_QR_RESPONSE,
+    PAIR_PAKE_INIT,
+    PAIR_PAKE_SERVER_B,
+    PAIR_PAKE_CLIENT_M1,
+    PAIR_APPROVAL_WAIT,
+    PAIR_APPROVED,
+    PAIR_REJECTED,
+    PAIR_RESUME,
+    LOAD,
+    READY,
+    PLAY,
+    PAUSE,
+    SEEK,
+    SYNC_PING,
+    SYNC_PONG,
+    POSITION,
+    STATE_SNAPSHOT,
+    HEARTBEAT,
+    KICK,
+    KEY_ROTATE,
+    ERROR
+}
+
+enum class TransportKind {
+    WIFI,
+    BLUETOOTH_CONTROL
+}
+
+enum class ClientJoinStep {
+    IDLE,
+    CONNECTING,
+    VERIFYING,
+    DOWNLOADING,
+    READY,
+    FAILED
+}
+
+enum class AppLanguage(val code: String) {
+    EN("en"),
+    BN("bn")
+}
+
+enum class ThemePreference {
+    SYSTEM,
+    LIGHT,
+    DARK
+}
+
+@Immutable
+data class DriftActionReport(
+    val driftMs: Double = 0.0,
+    val actionTaken: String = "SYNCED (<20ms)",
+    val targetSpeed: Float = 1.00f,
+    val triggeredHardSeek: Boolean = false
+)
+
+/**
+ * Wire protocol message envelope:
+ * {protocolVersion, sessionId, epoch, seq, senderId, type, payload, ivHex, ciphertextHex}
+ */
+@Immutable
+data class ProtocolMessage(
+    val protocolVersion: Int = PROTOCOL_VERSION,
+    val sessionId: String,
+    val epoch: Int,
+    val seq: Long,
+    val senderId: String,
+    val type: MessageType,
+    val payloadJson: String = "{}",
+    val ivHex: String = "",
+    val ciphertextHex: String = ""
+) {
+    fun toJsonString(): String {
+        return MisuJsonCodec.encodeStringMap(
+            listOf(
+                "protocolVersion" to protocolVersion,
+                "sessionId" to sessionId,
+                "epoch" to epoch,
+                "seq" to seq,
+                "senderId" to senderId,
+                "type" to type.name,
+                "payload" to payloadJson,
+                "ivHex" to ivHex,
+                "ciphertextHex" to ciphertextHex
+            )
+        )
+    }
+
+    companion object {
+        const val PROTOCOL_VERSION = 1
+
+        fun fromJsonString(raw: String): ProtocolMessage {
+            val map = MisuJsonCodec.decodeFlatObject(raw)
+            return ProtocolMessage(
+                protocolVersion = map["protocolVersion"]?.toIntOrNull() ?: PROTOCOL_VERSION,
+                sessionId = map["sessionId"] ?: "",
+                epoch = map["epoch"]?.toIntOrNull() ?: 1,
+                seq = map["seq"]?.toLongOrNull() ?: 0L,
+                senderId = map["senderId"] ?: "",
+                type = MessageType.valueOf(map.getValue("type")),
+                payloadJson = map["payload"] ?: "{}",
+                ivHex = map["ivHex"] ?: "",
+                ciphertextHex = map["ciphertextHex"] ?: ""
+            )
+        }
+    }
+}
+
+/**
+ * Real local audio track metadata.
+ * Raw file paths are never sent over the network; only [fileId] is transmitted.
+ */
+@Immutable
+data class TrackMetadata(
+    val fileId: String,
+    val title: String,
+    val artist: String,
+    val durationMs: Long,
+    val sizeBytes: Long,
+    val sha256: String,
+    val mimeType: String,
+    val localUriOrPath: String,
+    val embeddedArtworkBytes: ByteArray? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TrackMetadata) return false
+        return fileId == other.fileId && sha256 == other.sha256 && localUriOrPath == other.localUriOrPath
+    }
+
+    override fun hashCode(): Int {
+        var result = fileId.hashCode()
+        result = 31 * result + sha256.hashCode()
+        result = 31 * result + localUriOrPath.hashCode()
+        return result
+    }
+}
+
+/**
+ * Closed-session QR payload (§7.1):
+ * {ip, port, sessionId, secret (128-bit random), certSha256, expiry}
+ * Expires in 3 minutes, single-use.
+ */
+@Immutable
+data class QrPairingPayload(
+    val ip: String,
+    val port: Int,
+    val sessionId: String,
+    val secretHex: String,
+    val certSha256: String,
+    val expiresAtEpochMs: Long,
+    val consumed: Boolean = false
+) {
+    fun isExpired(nowEpochMs: Long): Boolean = nowEpochMs >= expiresAtEpochMs
+
+    fun isUsable(nowEpochMs: Long): Boolean = !consumed && !isExpired(nowEpochMs)
+
+    fun toJsonString(): String {
+        return MisuJsonCodec.encodeStringMap(
+            listOf(
+                "ip" to ip,
+                "port" to port,
+                "sessionId" to sessionId,
+                "secret" to secretHex,
+                "certSha256" to certSha256,
+                "expiry" to expiresAtEpochMs
+            )
+        )
+    }
+
+    companion object {
+        fun fromScannedString(raw: String): Result<QrPairingPayload> = runCatching {
+            val map = MisuJsonCodec.decodeFlatObject(raw)
+            QrPairingPayload(
+                ip = map.getValue("ip"),
+                port = map.getValue("port").toInt(),
+                sessionId = map.getValue("sessionId"),
+                secretHex = map.getValue("secret"),
+                certSha256 = map.getValue("certSha256"),
+                expiresAtEpochMs = map.getValue("expiry").toLong(),
+                consumed = false
+            )
+        }
+    }
+}
+
+/**
+ * Real incoming device join request waiting for Host approval and 4-digit SAS verification.
+ */
+@Immutable
+data class PairingRequest(
+    val deviceId: String,
+    val deviceName: String,
+    val sasCode: String,
+    val publicKeyHex: String,
+    val requestedAtEpochMs: Long
+)
+
+/**
+ * Real connected client device on the Host's allowlist.
+ */
+@Immutable
+data class ConnectedPeer(
+    val deviceId: String,
+    val deviceName: String,
+    val phase: ProtocolPhase,
+    val downloadProgressPercent: Int = 0,
+    val bytesDownloaded: Long = 0L,
+    val sha256Verified: Boolean = false,
+    val codecVerified: Boolean = false,
+    val clockOffsetMs: Double = 0.0,
+    val minRttMs: Double = 0.0,
+    val syncErrorMs: Double = 0.0,
+    val playbackSpeed: Float = 1.0f,
+    val sasCode: String = "",
+    val publicKeyHex: String = "",
+    val lastHeartbeatNanos: Long = 0L
+)
+
+@Immutable
+data class DiscoveredHost(
+    val rotatingNsdId: String,
+    val hostIp: String,
+    val port: Int,
+    val reachable: Boolean = true
+)
+
+/**
+ * Single Source of Truth held inside MisuPlaybackService.
+ * Contains zero fake or pre-populated tracks/peers.
+ */
+@Immutable
+data class SessionState(
+    val phase: ProtocolPhase = ProtocolPhase.IDLE,
+    val role: SessionRole = SessionRole.NONE,
+    val localDeviceId: String = "",
+    val localDeviceName: String = "",
+    val wifiIpAddress: String? = null,
+    val boundPort: Int = 0,
+    val rotatingNsdId: String = "",
+    val sessionId: String = "",
+    val sessionEpoch: Int = 1,
+    val lastSequenceNumber: Long = 0L,
+    val joinWindowOpen: Boolean = true,
+    val maxConnectedDevices: Int = 8,
+    val qrPayload: QrPairingPayload? = null,
+    val qrRemainingSeconds: Int = 0,
+    val pakePinCode: String = "",
+    val pakeFailedAttempts: Int = 0,
+    val pakePinLocked: Boolean = false,
+    val certSha256: String = "",
+    val currentTrack: TrackMetadata? = null,
+    val trackQueue: List<TrackMetadata> = emptyList(),
+    val currentQueueIndex: Int = 0,
+    val isPlaying: Boolean = false,
+    val playbackPositionMs: Long = 0L,
+    val trackDurationMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val manualLatencyOffsetMs: Int = 0,
+    val hardwareOutputLatencyMs: Int = 0,
+    val clockOffsetMs: Double = 0.0,
+    val minRttMs: Double = 0.0,
+    val pingSampleCount: Int = 0,
+    val syncErrorMs: Double = 0.0,
+    val pendingApprovals: List<PairingRequest> = emptyList(),
+    val connectedPeers: List<ConnectedPeer> = emptyList(),
+    val discoveredHosts: List<DiscoveredHost> = emptyList(),
+    val clientIsolationSuspected: Boolean = false,
+    val clientJoinStep: ClientJoinStep = ClientJoinStep.IDLE,
+    val clientSasCode: String = "",
+    val clientDownloadPercent: Int = 0,
+    val clientDownloadedBytes: Long = 0L,
+    val clientTotalBytes: Long = 0L,
+    val readyWaitTimedOut: Boolean = false,
+    val wifiLockHeld: Boolean = false,
+    val wakeLockHeld: Boolean = false,
+    val batteryExemptionGranted: Boolean = false,
+    val errorMessage: String? = null
+)

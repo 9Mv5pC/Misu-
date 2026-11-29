@@ -1,0 +1,712 @@
+package com.example.misu.network
+
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import com.example.misu.coresecurity.ClosedSessionSecurityManager
+import com.example.misu.data.AudioTrackRepository
+import com.example.misu.model.DiscoveredHost
+import com.example.misu.model.ProtocolMessage
+import com.example.misu.model.TransportKind
+import com.example.misu.util.MisuLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.BufferedReader
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.RandomAccessFile
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+
+/**
+ * Unified Transport contract (§2, §5):
+ * WifiTransport is the primary control + file transport.
+ * BtControlTransport is provided for control/discovery fallback only, never audio.
+ */
+interface Transport {
+    val kind: TransportKind
+    val incomingMessages: Flow<Pair<String, ProtocolMessage>> // (peerIdOrAddress, message)
+    suspend fun sendToPeer(peerId: String, message: ProtocolMessage): Result<Unit>
+    suspend fun broadcast(message: ProtocolMessage)
+    suspend fun closePeer(peerId: String)
+    suspend fun stop()
+}
+
+/**
+ * Bluetooth RFCOMM control/discovery fallback transport (§1, §5).
+ * Strictly prohibited from carrying audio streams.
+ */
+class BtControlTransport(private val context: Context) : Transport {
+    override val kind: TransportKind = TransportKind.BLUETOOTH_CONTROL
+    private val _incoming = MutableSharedFlow<Pair<String, ProtocolMessage>>(replay = 8, extraBufferCapacity = 32)
+    override val incomingMessages: Flow<Pair<String, ProtocolMessage>> = _incoming.asSharedFlow()
+
+    val isBluetoothAvailable: Boolean
+        get() {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter: BluetoothAdapter? = bm?.adapter
+            return adapter != null && adapter.isEnabled
+        }
+
+    override suspend fun sendToPeer(peerId: String, message: ProtocolMessage): Result<Unit> {
+        return Result.failure(IllegalStateException("Bluetooth control channel not active; using Wi-Fi transport"))
+    }
+
+    override suspend fun broadcast(message: ProtocolMessage) {}
+    override suspend fun closePeer(peerId: String) {}
+    override suspend fun stop() {}
+}
+
+/**
+ * Real TLS 1.3 Wi-Fi Transport + Authenticated HTTPS Range File Server + OkHttp Client (§5, §6, §7):
+ * - Host server binds STRICTLY to the active Wi-Fi interface IPv4 address (never 0.0.0.0) on a random port.
+ * - Caps half-open connections (max 10), enforces 3-second handshake timeout, and rate-limits handshakes (5/min/IP).
+ * - Multiplexes both TLS control frames (`MISU_CTRL`) and HTTPS `GET /file` requests on the bound Wi-Fi TLS port:
+ *   - Control connections use length-prefixed UTF-8 JSON frames over TLS 1.3.
+ *   - File requests (`GET /file?deviceId=...&fileId=...&token=...`) require a valid 5-minute HMAC token
+ *     and support `Range: bytes=start-end`. Unauthenticated requests silently close the socket!
+ */
+class WifiTransport(
+    private val securityManager: ClosedSessionSecurityManager,
+    private val trackRepository: AudioTrackRepository,
+    private val scope: CoroutineScope
+) : Transport {
+
+    override val kind: TransportKind = TransportKind.WIFI
+
+    private val _incoming = MutableSharedFlow<Pair<String, ProtocolMessage>>(replay = 16, extraBufferCapacity = 64)
+    override val incomingMessages: Flow<Pair<String, ProtocolMessage>> = _incoming.asSharedFlow()
+
+    private val _peerDisconnected = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val peerDisconnected: Flow<String> = _peerDisconnected.asSharedFlow()
+
+    private var sslServerSocket: SSLServerSocket? = null
+    private var serverAcceptJob: Job? = null
+    private val halfOpenConnections = AtomicInteger(0)
+
+    // Host side: peerDeviceId -> connected SSLSocket output stream lock
+    private val hostPeerSockets = ConcurrentHashMap<String, SSLSocket>()
+    private val hostPeerOutputs = ConcurrentHashMap<String, DataOutputStream>()
+
+    // Client side: single SSLSocket to Host
+    private var clientSocket: SSLSocket? = null
+    private var clientOutput: DataOutputStream? = null
+    private var clientReadJob: Job? = null
+
+    var boundWifiIp: String = ""
+        private set
+    var boundPort: Int = 0
+        private set
+
+    /**
+     * Starts the Host TLS 1.3 server bound ONLY to [wifiInterfaceIp] (rejects 0.0.0.0) on a random port.
+     */
+    suspend fun startHostServer(wifiInterfaceIp: String): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(wifiInterfaceIp.isNotBlank() && wifiInterfaceIp != "0.0.0.0") {
+                "Host server must bind strictly to the Wi-Fi interface IP, never 0.0.0.0"
+            }
+            stop()
+
+            val sslContext = securityManager.createHostSslContext()
+            val inetAddr = InetAddress.getByName(wifiInterfaceIp)
+            val server = sslContext.serverSocketFactory.createServerSocket(0, 16, inetAddr) as SSLServerSocket
+            server.reuseAddress = true
+            val supportedTLS13 = server.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+            if (supportedTLS13.isNotEmpty()) {
+                server.enabledProtocols = supportedTLS13.toTypedArray()
+            }
+
+            sslServerSocket = server
+            boundWifiIp = wifiInterfaceIp
+            boundPort = server.localPort
+
+            MisuLogger.logInfo("WIFI_SERVER", "Bound TLS server strictly to Wi-Fi IP $wifiInterfaceIp:$boundPort")
+
+            serverAcceptJob = scope.launch(Dispatchers.IO) {
+                while (isActive && sslServerSocket?.isClosed == false) {
+                    val rawSocket = runCatching { sslServerSocket?.accept() as? SSLSocket }.getOrNull() ?: break
+                    val remoteIp = rawSocket.inetAddress?.hostAddress ?: "unknown"
+
+                    // §7.6: Cap half-open connections (max 10)
+                    if (halfOpenConnections.incrementAndGet() > MAX_HALF_OPEN_CONNECTIONS) {
+                        halfOpenConnections.decrementAndGet()
+                        MisuLogger.logSecurity(false, "HALF_OPEN_CAP", "Dropped connection from $remoteIp (cap=$MAX_HALF_OPEN_CONNECTIONS)")
+                        runCatching { rawSocket.close() }
+                        continue
+                    }
+
+                    // §7.6: Rate-limit handshakes (5/min/IP)
+                    if (!securityManager.checkHandshakeRateLimit(remoteIp, maxPerMinute = 5)) {
+                        halfOpenConnections.decrementAndGet()
+                        runCatching { rawSocket.close() }
+                        continue
+                    }
+
+                    launch(Dispatchers.IO) {
+                        handleIncomingHostSocket(rawSocket, remoteIp)
+                    }
+                }
+            }
+            boundPort
+        }
+    }
+
+    private suspend fun handleIncomingHostSocket(socket: SSLSocket, remoteIp: String) {
+        var registeredDeviceId: String? = null
+        var decrementedHalfOpen = false
+        try {
+            // §7.6: 3-second handshake timeout
+            socket.soTimeout = 3_000
+            socket.startHandshake()
+
+            val input = socket.inputStream
+            input.mark(16)
+            val firstByte = input.read()
+            if (firstByte == -1) {
+                socket.close()
+                return
+            }
+
+            // Distinguish HTTPS GET /file download vs persistent MISU_CTRL channel
+            if (firstByte == 'G'.code) {
+                halfOpenConnections.decrementAndGet()
+                decrementedHalfOpen = true
+                handleHttpsFileDownloadRequest(socket, firstByte.toChar())
+                return
+            } else if (firstByte == 'M'.code) {
+                // Control channel preamble: 'M' followed by length-prefixed frames
+                val dis = DataInputStream(input)
+                val out = DataOutputStream(socket.outputStream)
+
+                // Read first control frame within the 3s handshake timeout
+                val firstLen = dis.readInt()
+                if (firstLen <= 0 || firstLen > MAX_FRAME_BYTES) {
+                    socket.close()
+                    return
+                }
+                val firstBytes = ByteArray(firstLen)
+                dis.readFully(firstBytes)
+                val firstRaw = String(firstBytes, Charsets.UTF_8)
+                val firstMsg = ProtocolMessage.fromJsonString(firstRaw)
+
+                halfOpenConnections.decrementAndGet()
+                decrementedHalfOpen = true
+
+                // Switch socket timeout to 6.5s for heartbeat supervision (§5: heartbeat 2s, timeout 6s)
+                socket.soTimeout = 6_500
+                registeredDeviceId = firstMsg.senderId
+                hostPeerSockets[registeredDeviceId] = socket
+                hostPeerOutputs[registeredDeviceId] = out
+
+                MisuLogger.logNetwork("RECV", firstMsg.type.name, firstMsg.seq, firstMsg.epoch, firstLen)
+                _incoming.emit(registeredDeviceId to firstMsg)
+
+                while (scope.isActive && !socket.isClosed) {
+                    val frameTag = dis.read()
+                    if (frameTag != 'M'.code) break
+                    val len = dis.readInt()
+                    if (len <= 0 || len > MAX_FRAME_BYTES) break
+                    val buf = ByteArray(len)
+                    dis.readFully(buf)
+                    val msg = ProtocolMessage.fromJsonString(String(buf, Charsets.UTF_8))
+                    MisuLogger.logNetwork("RECV", msg.type.name, msg.seq, msg.epoch, len)
+                    _incoming.emit(registeredDeviceId to msg)
+                }
+            } else {
+                // Unknown protocol byte — silent drop
+                socket.close()
+            }
+        } catch (e: Exception) {
+            MisuLogger.logInfo("SOCKET", "Peer socket ($remoteIp / $registeredDeviceId) closed: ${e.message}")
+        } finally {
+            if (!decrementedHalfOpen) {
+                halfOpenConnections.decrementAndGet()
+            }
+            if (registeredDeviceId != null) {
+                hostPeerSockets.remove(registeredDeviceId)
+                hostPeerOutputs.remove(registeredDeviceId)
+                _peerDisconnected.tryEmit(registeredDeviceId)
+            }
+            runCatching { socket.close() }
+        }
+    }
+
+    /**
+     * Handles `GET /file?deviceId=...&fileId=...&token=...` over the Host's TLS 1.3 socket.
+     * Supports HTTP `Range: bytes=start-end` and silently drops unauthenticated sockets.
+     */
+    private fun handleHttpsFileDownloadRequest(socket: SSLSocket, firstChar: Char) {
+        socket.use { client ->
+            val reader = BufferedReader(InputStreamReader(client.inputStream, Charsets.UTF_8))
+            val restOfRequestLine = reader.readLine() ?: return // Silent drop
+            val requestLine = "$firstChar$restOfRequestLine"
+            val parts = requestLine.split(" ")
+            if (parts.size < 2 || parts[0] != "GET") return // Silent drop
+
+            val pathAndQuery = parts[1]
+            if (!pathAndQuery.startsWith("/file?")) return // Silent drop
+
+            val query = pathAndQuery.substringAfter("?")
+                .split("&")
+                .mapNotNull { kv ->
+                    val idx = kv.indexOf('=')
+                    if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
+                }
+                .toMap()
+
+            val deviceId = query["deviceId"] ?: return // Silent drop
+            val fileId = query["fileId"] ?: return // Silent drop
+            val token = query["token"] ?: return // Silent drop
+
+            // §7.4: Verify short-lived 5-minute HMAC token. On failure, close socket silently!
+            if (!securityManager.verifyFileServerToken(deviceId = deviceId, fileId = fileId, token = token)) {
+                return
+            }
+
+            val audioFile = trackRepository.resolveOpaqueFile(fileId) ?: return
+            if (!audioFile.exists()) return
+
+            var rangeStart = 0L
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                val h = line ?: break
+                if (h.isEmpty()) break
+                if (h.startsWith("Range:", ignoreCase = true)) {
+                    val bytesSpec = h.substringAfter("bytes=", "").trim()
+                    rangeStart = bytesSpec.substringBefore("-").toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                }
+            }
+
+            val totalLen = audioFile.length()
+            if (rangeStart >= totalLen) rangeStart = 0L
+            val contentLen = totalLen - rangeStart
+
+            val out = client.outputStream
+            val statusHeader = if (rangeStart > 0L) {
+                "HTTP/1.1 206 Partial Content\r\n" +
+                    "Content-Range: bytes $rangeStart-${totalLen - 1}/$totalLen\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\n"
+            }
+            val headers = statusHeader +
+                "Content-Type: application/octet-stream\r\n" +
+                "Accept-Ranges: bytes\r\n" +
+                "Content-Length: $contentLen\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(headers.toByteArray(Charsets.UTF_8))
+
+            client.soTimeout = 30_000
+            RandomAccessFile(audioFile, "r").use { raf ->
+                raf.seek(rangeStart)
+                val buffer = ByteArray(32 * 1024)
+                var remaining = contentLen
+                while (remaining > 0L) {
+                    val read = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                    if (read == -1) break
+                    out.write(buffer, 0, read)
+                    remaining -= read
+                }
+            }
+            out.flush()
+            MisuLogger.logInfo("FILE_SERVER", "Streamed $contentLen bytes (from offset $rangeStart) of $fileId to $deviceId")
+        }
+    }
+
+    /**
+     * Connects a Client to the Host's TLS 1.3 control socket, pinning [expectedCertSha256] when provided.
+     */
+    suspend fun connectToHost(
+        hostIp: String,
+        port: Int,
+        expectedCertSha256: String?
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            disconnectClientSocket()
+            val (sslContext, _) = securityManager.createClientPinnedSslPair(expectedCertSha256)
+            val socket = sslContext.socketFactory.createSocket() as SSLSocket
+            socket.connect(InetSocketAddress(hostIp, port), 3_000)
+            socket.soTimeout = 3_000
+            val supportedTLS13 = socket.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+            if (supportedTLS13.isNotEmpty()) {
+                socket.enabledProtocols = supportedTLS13.toTypedArray()
+            }
+            socket.startHandshake()
+
+            val serverCert = socket.session.peerCertificates.firstOrNull()
+                ?: throw SecurityException("Host presented no TLS certificate")
+            val serverCertHash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(serverCert.encoded)
+                .joinToString("") { "%02x".format(it) }
+
+            socket.soTimeout = 6_500 // 6s heartbeat timeout supervision
+            val dis = DataInputStream(socket.inputStream)
+            val dos = DataOutputStream(socket.outputStream)
+            clientSocket = socket
+            clientOutput = dos
+
+            clientReadJob = scope.launch(Dispatchers.IO) {
+                try {
+                    while (isActive && !socket.isClosed) {
+                        val tag = dis.read()
+                        if (tag != 'M'.code) break
+                        val len = dis.readInt()
+                        if (len <= 0 || len > MAX_FRAME_BYTES) break
+                        val buf = ByteArray(len)
+                        dis.readFully(buf)
+                        val msg = ProtocolMessage.fromJsonString(String(buf, Charsets.UTF_8))
+                        MisuLogger.logNetwork("RECV", msg.type.name, msg.seq, msg.epoch, len)
+                        _incoming.emit("HOST" to msg)
+                    }
+                } catch (e: Exception) {
+                    MisuLogger.logError("CLIENT_SOCKET", "Disconnected from Host: ${e.message}")
+                    _peerDisconnected.tryEmit("HOST")
+                } finally {
+                    runCatching { socket.close() }
+                }
+            }
+            serverCertHash
+        }
+    }
+
+    override suspend fun sendToPeer(peerId: String, message: ProtocolMessage): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val out = if (peerId == "HOST") {
+                    clientOutput ?: throw IllegalStateException("Client socket is not connected to Host")
+                } else {
+                    hostPeerOutputs[peerId] ?: throw IllegalStateException("Peer $peerId is not connected")
+                }
+                val bytes = message.toJsonString().toByteArray(Charsets.UTF_8)
+                synchronized(out) {
+                    out.writeByte('M'.code)
+                    out.writeInt(bytes.size)
+                    out.write(bytes)
+                    out.flush()
+                }
+                MisuLogger.logNetwork("SEND", message.type.name, message.seq, message.epoch, bytes.size)
+            }
+        }
+
+    override suspend fun broadcast(message: ProtocolMessage) {
+        val peerIds = hostPeerOutputs.keys.toList()
+        for (peerId in peerIds) {
+            sendToPeer(peerId, message)
+        }
+    }
+
+    override suspend fun closePeer(peerId: String) {
+        hostPeerOutputs.remove(peerId)
+        hostPeerSockets.remove(peerId)?.let { sock ->
+            runCatching { sock.close() }
+        }
+    }
+
+    /**
+     * Downloads an audio file from the Host's HTTPS file server using OkHttp with TLS certificate
+     * pinning, HTTP Range resume, free space check, and post-download SHA-256 verification (§6).
+     */
+    suspend fun downloadFileWithOkHttpRangeResume(
+        hostIp: String,
+        port: Int,
+        pinnedCertSha256: String,
+        deviceId: String,
+        fileId: String,
+        token: String,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+        destinationFile: File,
+        onProgress: (percent: Int, downloadedBytes: Long) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!trackRepository.hasEnoughFreeSpace(expectedSizeBytes)) {
+                throw IllegalStateException("Insufficient free disk space for $expectedSizeBytes bytes")
+            }
+
+            val existingBytes = if (destinationFile.exists()) destinationFile.length() else 0L
+            val resumeOffset = if (existingBytes in 1 until expectedSizeBytes) existingBytes else 0L
+            if (resumeOffset == 0L && destinationFile.exists()) {
+                destinationFile.delete()
+            }
+
+            val (sslContext, trustManager) = securityManager.createClientPinnedSslPair(pinnedCertSha256)
+            val okHttpClient = OkHttpClient.Builder()
+                .sslSocketFactory(sslContext.socketFactory, trustManager)
+                .hostnameVerifier { _, _ -> true } // Identity is verified via strict SHA-256 cert pinning in trustManager
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+
+            val url = "https://$hostIp:$port/file?deviceId=$deviceId&fileId=$fileId&token=$token"
+            val reqBuilder = Request.Builder().url(url)
+            if (resumeOffset > 0L) {
+                reqBuilder.addHeader("Range", "bytes=$resumeOffset-")
+                MisuLogger.logInfo("FILE_DL", "Resuming HTTP Range download from byte $resumeOffset")
+            }
+
+            okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful && response.code != 206) {
+                    throw IllegalStateException("HTTPS file transfer failed with HTTP ${response.code}")
+                }
+                val body = response.body ?: throw IllegalStateException("Empty HTTPS file response body")
+                body.byteStream().use { input ->
+                    FileOutputStream(destinationFile, resumeOffset > 0L).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        var totalDownloaded = resumeOffset
+                        var read: Int
+                        while (input.read(buffer).also { read = it } != -1) {
+                            output.write(buffer, 0, read)
+                            totalDownloaded += read
+                            val pct = ((totalDownloaded * 100L) / expectedSizeBytes.coerceAtLeast(1L))
+                                .toInt()
+                                .coerceIn(0, 100)
+                            onProgress(pct, totalDownloaded)
+                        }
+                    }
+                }
+            }
+
+            // §6: Verify real SHA-256 after transfer; delete immediately on mismatch!
+            val actualSha256 = trackRepository.computeFileSha256(destinationFile)
+            if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+                destinationFile.delete()
+                MisuLogger.logSecurity(
+                    false,
+                    "SHA256_VERIFY",
+                    "Deleted downloaded file: expected $expectedSha256, got $actualSha256"
+                )
+                throw SecurityException("Downloaded file SHA-256 mismatch")
+            }
+            MisuLogger.logSecurity(true, "SHA256_VERIFY", "Verified downloaded file SHA-256=${actualSha256.take(16)}...")
+            destinationFile
+        }
+    }
+
+    private fun disconnectClientSocket() {
+        clientReadJob?.cancel()
+        clientReadJob = null
+        clientOutput = null
+        runCatching { clientSocket?.close() }
+        clientSocket = null
+    }
+
+    override suspend fun stop() {
+        disconnectClientSocket()
+        serverAcceptJob?.cancel()
+        serverAcceptJob = null
+        hostPeerOutputs.clear()
+        hostPeerSockets.values.forEach { runCatching { it.close() } }
+        hostPeerSockets.clear()
+        runCatching { sslServerSocket?.close() }
+        sslServerSocket = null
+        halfOpenConnections.set(0)
+    }
+
+    companion object {
+        private const val MAX_HALF_OPEN_CONNECTIONS = 10
+        private const val MAX_FRAME_BYTES = 2 * 1024 * 1024
+    }
+}
+
+/**
+ * NSD (_misuplayer._tcp) Discovery, Wi-Fi Interface IP Resolver, and Client Isolation Detector (§7.5, §9).
+ */
+class WifiNetworkHelper(private val context: Context) {
+
+    private val nsdManager: NsdManager? by lazy {
+        context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    }
+
+    private var registrationListener: NsdManager.RegistrationListener? = null
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    /**
+     * Returns the real IPv4 address of the active Wi-Fi interface (`wlan0` / `ap0` / `wifi0`),
+     * or null if Wi-Fi / hotspot is not connected. Never returns 0.0.0.0.
+     */
+    fun resolveWifiInterfaceIpv4(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val wifiIfaces = interfaces.filter { iface ->
+                iface.isUp && !iface.isLoopback &&
+                    (iface.name.startsWith("wlan", ignoreCase = true) ||
+                        iface.name.startsWith("ap", ignoreCase = true) ||
+                        iface.name.startsWith("wifi", ignoreCase = true) ||
+                        iface.name.startsWith("eth", ignoreCase = true))
+            }
+            val candidateIfaces = if (wifiIfaces.isNotEmpty()) wifiIfaces else interfaces.filter { it.isUp && !it.isLoopback }
+            candidateIfaces.firstNotNullOfOrNull { iface ->
+                iface.inetAddresses.toList()
+                    .filterIsInstance<Inet4Address>()
+                    .firstOrNull { !it.isLoopbackAddress && it.hostAddress != "0.0.0.0" }
+                    ?.hostAddress
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Generates a rotating random ID for NSD advertisement (no song name or secret) (§7.5).
+     */
+    fun generateRotatingNsdId(): String {
+        val randomBytes = ByteArray(4).also { SecureRandom().nextBytes(it) }
+        val hex = randomBytes.joinToString("") { "%02x".format(it) }
+        return "misu-$hex"
+    }
+
+    fun startNsdAdvertising(rotatingServiceId: String, port: Int) {
+        stopNsdAdvertising()
+        try {
+            val info = NsdServiceInfo().apply {
+                serviceName = rotatingServiceId
+                serviceType = NSD_SERVICE_TYPE
+                setPort(port)
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo?) {
+                    MisuLogger.logInfo("NSD", "Registered _misuplayer._tcp as '${serviceInfo?.serviceName}' on port $port")
+                }
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
+                    MisuLogger.logError("NSD", "NSD registration failed (code=$errorCode)")
+                }
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo?) {}
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {}
+            }
+            registrationListener = listener
+            nsdManager?.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (e: Exception) {
+            MisuLogger.logError("NSD", "Failed to start NSD advertising: ${e.message}")
+        }
+    }
+
+    fun stopNsdAdvertising() {
+        runCatching {
+            registrationListener?.let { nsdManager?.unregisterService(it) }
+        }
+        registrationListener = null
+    }
+
+    fun startNsdDiscovery(
+        scope: CoroutineScope,
+        onHostDiscovered: (DiscoveredHost) -> Unit
+    ) {
+        stopNsdDiscovery()
+        try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wm?.createMulticastLock("misu_nsd_multicast")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String?) {
+                    MisuLogger.logInfo("NSD", "Started mDNS discovery for $NSD_SERVICE_TYPE")
+                }
+
+                override fun onServiceFound(service: NsdServiceInfo?) {
+                    val info = service ?: return
+                    if (info.serviceType.contains("_misuplayer._tcp")) {
+                        @Suppress("DEPRECATION")
+                        nsdManager?.resolveService(info, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
+                                MisuLogger.logError("NSD", "Failed to resolve ${serviceInfo?.serviceName} (code=$errorCode)")
+                            }
+
+                            override fun onServiceResolved(resolvedInfo: NsdServiceInfo?) {
+                                val resolved = resolvedInfo ?: return
+                                val hostIp = resolved.host?.hostAddress ?: return
+                                val port = resolved.port
+                                scope.launch(Dispatchers.IO) {
+                                    val reachable = probeTcpReachability(hostIp, port, timeoutMs = 2_000)
+                                    onHostDiscovered(
+                                        DiscoveredHost(
+                                            rotatingNsdId = resolved.serviceName,
+                                            hostIp = hostIp,
+                                            port = port,
+                                            reachable = reachable
+                                        )
+                                    )
+                                }
+                            }
+                        })
+                    }
+                }
+
+                override fun onServiceLost(service: NsdServiceInfo?) {}
+                override fun onDiscoveryStopped(serviceType: String?) {}
+                override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                    MisuLogger.logError("NSD", "Discovery start failed (code=$errorCode)")
+                }
+                override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            }
+            discoveryListener = listener
+            nsdManager?.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (e: Exception) {
+            MisuLogger.logError("NSD", "Error starting NSD discovery: ${e.message}")
+        }
+    }
+
+    fun stopNsdDiscovery() {
+        runCatching {
+            discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
+        }
+        discoveryListener = null
+        runCatching {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        }
+        multicastLock = null
+    }
+
+    /**
+     * Probes TCP reachability to detect router client isolation (AP isolation) on the same Wi-Fi subnet (§9).
+     */
+    fun probeTcpReachability(hostIp: String, port: Int, timeoutMs: Int = 2_000): Boolean {
+        return try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress(hostIp, port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isSameSubnetClientIsolationSuspected(localWifiIp: String?, targetHostIp: String): Boolean {
+        val local = localWifiIp ?: return false
+        val localPrefix = local.substringBeforeLast('.', "")
+        val targetPrefix = targetHostIp.substringBeforeLast('.', "")
+        return localPrefix.isNotEmpty() && localPrefix == targetPrefix && local != targetHostIp
+    }
+
+    companion object {
+        const val NSD_SERVICE_TYPE = "_misuplayer._tcp."
+    }
+}

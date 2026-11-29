@@ -1,0 +1,130 @@
+<resources>
+    <string name="app_name">Misu Player</string>
+    <string name="notification_channel_name">মিসু প্লেব্যাক সিঙ্ক</string>
+    <string name="notification_channel_desc">সিঙ্ক্রোনাইজড লোকাল ফোরগ্রাউন্ড অডিও প্লেব্যাক</string>
+
+    <!-- Home Screen -->
+    <string name="home_subtitle">একই Wi-Fi-তে থাকা একাধিক ফোনে একসাথে লোকাল গান বাজান</string>
+    <string name="home_host_title">সেশন হোস্ট করুন (Host a session)</string>
+    <string name="home_host_desc">লোকাল গান বেছে নিন এবং সুরক্ষিত ক্লোজড সেশন তৈরি করুন</string>
+    <string name="home_join_title">সেশনে যোগ দিন (Join a session)</string>
+    <string name="home_join_desc">হোস্টের QR স্ক্যান করুন বা ৬ ডিজিট পিন দিয়ে গান নামিয়ে একসাথে প্লে করুন</string>
+    <string name="home_active_session_banner">চলমান সেশন (%1$s)</string>
+    <string name="home_open_player">প্লেয়ার খুলুন</string>
+    <string name="home_debug_hint_toast">ডিবাগ খুলতে আরও %1$d বার ট্যাপ করুন</string>
+
+    <!-- Host Screen -->
+    <string name="host_title">হোস্ট সেশন</string>
+    <string name="host_pick_song">লোকাল অডিও ফাইল বাছাই করুন</string>
+    <string name="host_change_song">গান পরিবর্তন করুন</string>
+    <string name="host_no_song_selected">এখনো কোনো অডিও ফাইল বাছাই করা হয়নি। শুরু করতে একটি লোকাল ফাইল বেছে নিন।</string>
+    <string name="host_qr_title">ক্লোজড সেশন পেয়ারিং QR</string>
+    <string name="host_qr_expired">QR-এর মেয়াদ শেষ</string>
+    <string name="host_qr_expires_in">মেয়াদ বাকি: %1$s</string>
+    <string name="host_qr_refresh">নতুন QR ও Secret</string>
+    <string name="host_pin_title">৬-ডিজিট SRP-6a PAKE পিন</string>
+    <string name="host_pin_copy">পিন কপি করুন</string>
+    <string name="host_pin_copied">পিন কপি হয়েছে</string>
+    <string name="host_pin_voided">৩ বার ভুল চেষ্টার পর পিন বাতিল হয়েছে। নতুন পিন পেতে QR রিফ্রেশ করুন।</string>
+    <string name="host_join_window_label">নতুন ডিভাইস যোগ দেওয়ার অনুমতি (Join Window)</string>
+    <string name="host_connected_devices">যুক্ত ডিভাইসসমূহ (%1$d/%2$d)</string>
+    <string name="host_no_devices">এখনো কোনো ফোন যুক্ত হয়নি। গেস্টদের QR স্ক্যান বা পিন দিতে বলুন।</string>
+    <string name="host_kick_button">বাদ দিন (Kick)</string>
+    <string name="host_kick_confirm_title">ডিভাইস বাদ দেবেন?</string>
+    <string name="host_kick_confirm_msg">%1$s-কে সেশন থেকে বাদ দিতে চান? এর Key বাতিল হবে এবং সেশন Key সাথে সাথে পরিবর্তিত হবে।</string>
+    <string name="host_approval_dialog_title">নতুন ডিভাইস যোগ দিতে চায়</string>
+    <string name="host_approval_dialog_msg">%1$s সেশনে ঢুকতে চায়। দুই ফোনেই নিচের ৪-ডিজিট SAS কোডটি মিলছে কি না যাচাই করুন:</string>
+    <string name="host_approve_action">অনুমতি দিন (Allow)</string>
+    <string name="host_reject_action">বাতিল (Reject)</string>
+    <string name="host_start_playing">গান শুরু করুন (Start Playing)</string>
+    <string name="host_start_anyway">এখনই শুরু করুন (Start Anyway)</string>
+    <string name="host_waiting_for_ready">সব অনুমোদিত ফোনের ডাউনলোড ও কোডেক যাচাই শেষ হওয়ার অপেক্ষা...</string>
+    <string name="host_wifi_bind_info">শুধু Wi-Fi IP-তে যুক্ত: %1$s:%2$d (NSD ID: %3$s)</string>
+
+    <!-- Join Screen -->
+    <string name="join_title">সেশনে যোগ দিন</string>
+    <string name="join_scan_qr_tab">QR স্ক্যান</string>
+    <string name="join_manual_pin_tab">IP ও পিন</string>
+    <string name="join_camera_permission_title">ক্যামেরা অনুমতি প্রয়োজন</string>
+    <string name="join_camera_permission_msg">হোস্টের QR কোড স্ক্যান করতে ক্যামেরা অনুমতি দরকার। আপনি চাইলে ম্যানুয়াল পিনও ব্যবহার করতে পারেন।</string>
+    <string name="join_grant_camera">ক্যামেরা অনুমতি দিন</string>
+    <string name="join_open_app_settings">অ্যাপ সেটিংস খুলুন</string>
+    <string name="join_discovered_hosts">Wi-Fi-তে খুঁজে পাওয়া NSD সেশন</string>
+    <string name="join_no_nsd_found">mDNS (_misuplayer._tcp) খোঁজা হচ্ছে... রাউটারে Client Isolation থাকলে হোস্টের হটস্পট ব্যবহার করুন বা ম্যানুয়ালি IP লিখুন।</string>
+    <string name="join_host_ip_label">হোস্টের Wi-Fi IP ঠিকানা</string>
+    <string name="join_host_port_label">পোর্ট (Port)</string>
+    <string name="join_pin_label">৬-ডিজিট পিন</string>
+    <string name="join_connect_action">PAKE যাচাই করে যুক্ত হোন</string>
+    <string name="join_pin_locked_error">৩ বার ভুল পিন দেওয়ায় পিন লক হয়েছে। হোস্টকে নতুন QR তৈরি করতে বলুন।</string>
+    <string name="join_step_connecting">১. TLS 1.3 হোস্ট সার্ভারের সাথে সংযোগ হচ্ছে</string>
+    <string name="join_step_verifying">২. PAKE / QR যাচাই ও হোস্ট অনুমোদনের অপেক্ষা (SAS: %1$s)</string>
+    <string name="join_step_downloading">৩. ফাইল ডাউনলোড ও SHA-256 যাচাই (%1$d%% • %2$s)</string>
+    <string name="join_step_ready">৪. কোডেক ও ExoPlayer যাচাই সম্পন্ন — READY</string>
+    <string name="join_cancel_action">বাতিল</string>
+
+    <!-- Player Screen -->
+    <string name="player_title">এখন বাজছে</string>
+    <string name="player_unknown_artist">লোকাল অডিও ফাইল</string>
+    <string name="player_sync_synced">সিঙ্কড (%1$d ms)</string>
+    <string name="player_sync_syncing">সিঙ্ক হচ্ছে (%1$d ms • %2$sx)</string>
+    <string name="player_sync_out_of_sync">সিঙ্কের বাইরে (%1$d ms)</string>
+    <string name="player_devices_chip">%1$dটি ফোন</string>
+    <string name="player_client_disabled_notice">সব ফোনের সিঙ্ক ঠিক রাখতে প্লেব্যাক কন্ট্রোল কেবল হোস্ট ফোন থেকে নিয়ন্ত্রিত হয়।</string>
+    <string name="player_volume_label">ফোনের ভলিউম</string>
+    <string name="player_end_session">সেশন শেষ করুন</string>
+    <string name="player_leave_session">সেশন ছাড়ুন</string>
+    <string name="player_end_confirm_title">সেশন বন্ধ করবেন?</string>
+    <string name="player_end_confirm_msg">সব ডিভাইস বিচ্ছিন্ন হবে, সব সিকিউরিটি Key ও ডাউনলোড ক্যাশ মুছে ফেলা হবে।</string>
+    <string name="player_leave_confirm_title">সেশন থেকে বের হবেন?</string>
+    <string name="player_leave_confirm_msg">হোস্ট থেকে বিচ্ছিন্ন হয়ে ডাউনলোড করা অডিও ক্যাশ মুছে ফেলতে চান?</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_title">সেটিংস</string>
+    <string name="settings_latency_title">অডিও আউটপুট ল্যাটেন্সি অফসেট</string>
+    <string name="settings_latency_desc">আপনার ফোনের স্পিকারের হার্ডওয়্যার ডিলে সমন্বয় করতে স্লাইডার সরান (-300 ms থেকে +300 ms)।</string>
+    <string name="settings_test_beep">টেস্ট বিপ (Test Beep)</string>
+    <string name="settings_theme_title">থিম</string>
+    <string name="settings_theme_system">সিস্টেম ডিফল্ট</string>
+    <string name="settings_theme_light">লাইট</string>
+    <string name="settings_theme_dark">ডার্ক</string>
+    <string name="settings_keep_screen_on">সেশন চলাকালে স্ক্রিন চালু রাখুন</string>
+    <string name="settings_language_title">ভাষা / Language</string>
+    <string name="settings_battery_title">ব্যাটারি অপটিমাইজেশন ও ব্যাকগ্রাউন্ড সুরক্ষা</string>
+    <string name="settings_battery_status_granted">ব্যাটারি অপটিমাইজেশন ছাড় সক্রিয় আছে।</string>
+    <string name="settings_battery_status_needed">স্ক্রিন অফ থাকলেও নিরবচ্ছিন্ন প্লেব্যাকের জন্য ব্যাটারি অপটিমাইজেশন বন্ধ রাখার অনুমতি দিন।</string>
+    <string name="settings_open_battery_settings">ব্যাটারি সেটিংস খুলুন</string>
+    <string name="settings_oem_help_title">OEM ব্যাকগ্রাউন্ড নির্দেশনা (Xiaomi / Oppo / Vivo / Samsung)</string>
+    <string name="settings_oem_xiaomi">Xiaomi (MIUI/HyperOS): App Info → Battery Saver → No restrictions এবং Autostart চালু করুন।</string>
+    <string name="settings_oem_oppo">Oppo / Realme (ColorOS): App Info → Battery Usage → Allow background activity ও Auto-launch চালু করুন।</string>
+    <string name="settings_oem_vivo">Vivo (FuntouchOS): iManager → App Manager → Autostart Manager → Misu Player চালু করুন।</string>
+    <string name="settings_oem_samsung">Samsung (One UI): App Info → Battery → Unrestricted বেছে নিন।</string>
+
+    <!-- Debug Screen -->
+    <string name="debug_title">লাইভ সিঙ্ক ও সিকিউরিটি ডিবাগ</string>
+    <string name="debug_telemetry_header">ক্লক সিঙ্ক ও প্রটোকল স্টেট</string>
+    <string name="debug_state_label">সেশন স্টেট</string>
+    <string name="debug_role_label">রোল</string>
+    <string name="debug_offset_label">মনোটোনিক ক্লক অফসেট</string>
+    <string name="debug_rtt_label">সর্বনিম্ন পিং RTT</string>
+    <string name="debug_samples_label">পিং স্যাম্পল</string>
+    <string name="debug_epoch_seq_label">ইপক / সিকোয়েন্স</string>
+    <string name="debug_speed_label">প্লেব্যাক স্পিড / সিঙ্ক</string>
+    <string name="debug_force_resync">১৫-পিং ক্লক সিঙ্ক চালান</string>
+    <string name="debug_devices_header">প্রতি ডিভাইসের সিঙ্ক এরর ও RTT</string>
+    <string name="debug_logs_header">লাইভ প্রটোকল ও সিকিউরিটি লগ (%1$d)</string>
+    <string name="debug_clock_offset">মনোটোনিক ক্লক অফসেট: %1$.2f ms</string>
+    <string name="debug_min_rtt">সর্বনিম্ন RTT: %1$.2f ms (%2$d স্যাম্পল)</string>
+    <string name="debug_state_epoch">স্টেট: %1$s • রোল: %2$s • ইপক: %3$d • সিকোয়েন্স: %4$d</string>
+    <string name="debug_resync_now">১৫-পিং ক্লক সিঙ্ক চালান</string>
+    <string name="debug_live_logs">লাইভ প্রটোকল ও সিকিউরিটি লগ</string>
+    <string name="debug_clear_logs">লগ মুছুন</string>
+
+    <!-- Common -->
+    <string name="common_confirm">নিশ্চিত করুন</string>
+    <string name="common_cancel">বাতিল</string>
+    <string name="common_retry">আবার চেষ্টা করুন</string>
+    <string name="common_back">পেছনে</string>
+    <string name="cd_navigate_back">পেছনে যান</string>
+    <string name="cd_qr_code">ক্লোজড সেশন পেয়ারিং QR কোড</string>
+    <string name="cd_album_art">গানের অ্যালবাম আর্টওয়ার্ক</string>
+</resources>
