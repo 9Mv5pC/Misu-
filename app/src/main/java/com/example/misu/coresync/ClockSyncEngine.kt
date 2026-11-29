@@ -9,7 +9,8 @@ import kotlin.math.abs
 
 /**
  * Monotonic time source abstraction (§4).
- * Uses SystemClock.elapsedRealtimeNanos() only; injectable for unit tests.
+ * Uses SystemClock.elapsedRealtimeNanos() only; injectable for unit tests
+ * (the controllable test clock lives in src/test, never in production).
  */
 interface MonotonicClock {
     fun elapsedRealtimeNanos(): Long
@@ -18,21 +19,6 @@ interface MonotonicClock {
 
 object SystemMonotonicClock : MonotonicClock {
     override fun elapsedRealtimeNanos(): Long = SystemClock.elapsedRealtimeNanos()
-}
-
-class FakeMonotonicClock(initialNanos: Long = 1_000_000_000L) : MonotonicClock {
-    private var currentNanos: Long = initialNanos
-
-    override fun elapsedRealtimeNanos(): Long = currentNanos
-
-    fun advanceByNanos(deltaNanos: Long) {
-        require(deltaNanos >= 0L) { "Monotonic clock cannot move backwards" }
-        currentNanos += deltaNanos
-    }
-
-    fun advanceByMs(deltaMs: Long) {
-        advanceByNanos(deltaMs * 1_000_000L)
-    }
 }
 
 /**
