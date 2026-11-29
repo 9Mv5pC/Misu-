@@ -85,9 +85,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@v4
-
       - name: Set up JDK
         uses: actions/setup-java@v4
         with:
@@ -96,15 +93,21 @@ jobs:
 
       - name: Set up Gradle (cache)
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+      - name: Create debug keystore (gitignored, required by build.gradle.kts)
+        run: |
+          keytool -genkeypair -v -keystore debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
 
       - name: Lint
-        run: ./gradlew lintDebug --stacktrace
+        run: gradle lintDebug --stacktrace
 
       - name: Unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: gradle testDebugUnitTest --stacktrace
 
       - name: Upload reports
         if: always()
@@ -137,12 +140,18 @@ jobs:
 
       - name: Set up Gradle (cache)
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+      - name: Create debug keystore (gitignored, required by build.gradle.kts)
+        run: |
+          keytool -genkeypair -v -keystore debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
 
       - name: Assemble debug
-        run: ./gradlew assembleDebug --stacktrace
+        run: gradle assembleDebug --stacktrace
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -176,23 +185,21 @@ jobs:
 
       - name: Set up Gradle (cache)
         uses: gradle/actions/setup-gradle@v4
-
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+        with:
+          gradle-version: "9.3.1"
 
       - name: Decode keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.MISU_KEYSTORE_BASE64 }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/misu-release.jks"
-          echo "MISU_KEYSTORE_PATH=$RUNNER_TEMP/misu-release.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/misu-release.jks" >> "$GITHUB_ENV"
 
       - name: Build release APK
         env:
-          MISU_KEYSTORE_PASSWORD: ${{ secrets.MISU_KEYSTORE_PASSWORD }}
-          MISU_KEY_ALIAS: ${{ secrets.MISU_KEY_ALIAS }}
-          MISU_KEY_PASSWORD: ${{ secrets.MISU_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --stacktrace
+          STORE_PASSWORD: ${{ secrets.MISU_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.MISU_KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
 
       - name: Remove keystore
         if: always()
