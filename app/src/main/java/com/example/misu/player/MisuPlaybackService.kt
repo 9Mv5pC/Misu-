@@ -712,7 +712,17 @@ class MisuSessionOrchestrator(
 
     fun startClientNsdDiscovery() {
         val localWifiIp = wifiHelper.resolveWifiInterfaceIpv4()
-        _sessionState.update { it.copy(wifiIpAddress = localWifiIp, discoveredHosts = emptyList()) }
+        _sessionState.update { state ->
+            state.copy(
+                wifiIpAddress = localWifiIp,
+                discoveredHosts = emptyList(),
+                errorMessage = if (state.role != SessionRole.CLIENT || state.clientJoinStep == ClientJoinStep.IDLE) {
+                    null
+                } else {
+                    state.errorMessage
+                }
+            )
+        }
         wifiHelper.startNsdDiscovery(scope) { host ->
             _sessionState.update { state ->
                 val list = (state.discoveredHosts.filterNot { it.rotatingNsdId == host.rotatingNsdId } + host)

@@ -1,6 +1,9 @@
 package com.example.misu.ui.screens
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -73,9 +77,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.misu.model.ClientJoinStep
@@ -91,6 +98,12 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.EnumMap
 import java.util.concurrent.Executors
+
+private tailrec fun Context.findJoinHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findJoinHostActivity()
+    else -> null
+}
 
 /**
  * Screen 3 — JoinScreen:
@@ -121,6 +134,7 @@ fun JoinScreen(
     var hostPortInput by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -134,9 +148,18 @@ fun JoinScreen(
         hasCameraPermission = granted
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission =
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onStartNsdDiscovery()
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             onStopNsdDiscovery()
         }
     }
@@ -211,46 +234,62 @@ fun JoinScreen(
                             onClick = { selectedTab = 0 },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("join_tab_qr_button")
                         ) {
                             Icon(imageVector = Icons.Default.QrCodeScanner, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(text = stringResource(id = R.string.join_scan_qr_tab))
+                            Text(
+                                text = stringResource(id = R.string.join_scan_qr_tab),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         OutlinedButton(
                             onClick = { selectedTab = 1 },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("join_tab_pin_button")
                         ) {
                             Icon(imageVector = Icons.Default.Password, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(text = stringResource(id = R.string.join_manual_pin_tab))
+                            Text(
+                                text = stringResource(id = R.string.join_manual_pin_tab),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     } else {
                         OutlinedButton(
                             onClick = { selectedTab = 0 },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("join_tab_qr_button")
                         ) {
                             Icon(imageVector = Icons.Default.QrCodeScanner, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(text = stringResource(id = R.string.join_scan_qr_tab))
+                            Text(
+                                text = stringResource(id = R.string.join_scan_qr_tab),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Button(
                             onClick = { selectedTab = 1 },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("join_tab_pin_button")
                         ) {
                             Icon(imageVector = Icons.Default.Password, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(text = stringResource(id = R.string.join_manual_pin_tab))
+                            Text(
+                                text = stringResource(id = R.string.join_manual_pin_tab),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -359,22 +398,29 @@ fun JoinScreen(
                                     },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("join_grant_camera_button")
                                 ) {
                                     Text(text = stringResource(id = R.string.join_grant_camera))
                                 }
                                 OutlinedButton(
                                     onClick = {
+                                        val hostActivity = context.findJoinHostActivity()
+                                        val targetContext: Context = hostActivity ?: context
                                         val intent = Intent(
                                             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                             Uri.fromParts("package", context.packageName, null)
-                                        )
-                                        context.startActivity(intent)
+                                        ).apply {
+                                            if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        runCatching { targetContext.startActivity(intent) }
+                                            .onFailure { e ->
+                                                MisuLogger.logError("CAMERA_PERM", "Failed to open app settings: ${e.message}")
+                                            }
                                     },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("join_open_settings_button")
                                 ) {
                                     Text(text = stringResource(id = R.string.join_open_app_settings))

@@ -3,6 +3,8 @@ package com.example.misu.network
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -546,39 +548,122 @@ class WifiNetworkHelper(private val context: Context) {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     /**
-     * Returns the real IPv4 address of the active Wi-Fi or Hotspot/SoftAP interface
-     * (`wlan*` / `ap*` / `swlan*` / `wifi*` / `softap*` / `p2p*` / `rndis*` / `eth*`),
-     * or null if neither Wi-Fi nor Hotspot is connected. Never falls back to cellular (`rmnet*` / `ccmni*`).
+     * Returns the real IPv4 address of the active Wi-Fi or Hotspot/SoftAP interface,
+     * or null if neither Wi-Fi nor Hotspot is connected.
+     *
+     * Works across Android 10..17+:
+     * 1. Queries ConnectivityManager for any network with NetworkCapabilities.TRANSPORT_WIFI
+     *    (Android 11+ / Android 17 restrict Netlink/NetworkInterface enumeration in untrusted apps).
+     * 2. Inspects NetworkInterface for Wi-Fi / SoftAP / Hotspot interfaces (`wlan*`, `ap*`, `swlan*`,
+     *    `wifi*`, `softap*`, `p2p*`), strictly rejecting cellular interfaces (`rmnet*`, `ccmni*`, etc.)
+     *    and requiring RFC 1918 private LAN IPv4 addresses (`192.168.x.x`, `172.16-31.x.x`, or `10.x.x.x`
+     *    on a verified Wi-Fi/SoftAP interface) so cellular CGNAT IPs (`10.x.x.x` on `ccmni*`/`rmnet_ipa*`)
+     *    are never picked when Wi-Fi is off.
+     * 3. Falls back to WifiManager.connectionInfo.ipAddress on older Android versions when connected to Wi-Fi.
      */
     fun resolveWifiInterfaceIpv4(): String? {
         return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            val wifiIfaces = interfaces.filter { iface ->
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                @Suppress("DEPRECATION")
+                val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+                val candidateNetworks = buildList {
+                    cm.activeNetwork?.let { add(it) }
+                    addAll(networks)
+                }.distinct()
+
+                for (network in candidateNetworks) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    ) {
+                        val linkProps = cm.getLinkProperties(network) ?: continue
+                        val ipv4 = linkProps.linkAddresses
+                            .mapNotNull { it.address as? Inet4Address }
+                            .firstOrNull { addr ->
+                                !addr.isLoopbackAddress &&
+                                    !addr.isLinkLocalAddress &&
+                                    addr.hostAddress != "0.0.0.0"
+                            }?.hostAddress
+                        if (!ipv4.isNullOrBlank()) {
+                            return ipv4
+                        }
+                    }
+                }
+            }
+
+            // 2. Inspect NetworkInterfaces for Wi-Fi or Hotspot/SoftAP (when hosting a local hotspot,
+            // ConnectivityManager may not register the SoftAP as a TRANSPORT_WIFI client network).
+            val interfaces = runCatching {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            }.getOrDefault(emptyList())
+
+            val wifiOrHotspotIfaces = interfaces.filter { iface ->
                 val name = iface.name.lowercase()
-                val isCellularOrTunnel = name.startsWith("rmnet") ||
-                    name.startsWith("ccmni") ||
-                    name.startsWith("pdp") ||
-                    name.startsWith("wwan") ||
-                    name.startsWith("clat") ||
-                    name.startsWith("tun") ||
-                    name.startsWith("ppp") ||
-                    name.startsWith("dummy")
-                val isWifiOrHotspot = name.startsWith("wlan") ||
-                    name.startsWith("ap") ||
+                val isCellularOrVirtual = name.contains("rmnet") ||
+                    name.contains("ccmni") ||
+                    name.contains("pdp") ||
+                    name.contains("wwan") ||
+                    name.contains("clat") ||
+                    name.contains("tun") ||
+                    name.contains("ppp") ||
+                    name.contains("dummy") ||
+                    name.contains("epdg") ||
+                    name.contains("v4-") ||
+                    name.contains("ims") ||
+                    name.contains("oem") ||
+                    name.contains("qmi") ||
+                    name.contains("rev_") ||
+                    name.contains("seth") ||
+                    name.contains("usb")
+                val isWifiOrSoftAp = name.startsWith("wlan") ||
                     name.startsWith("swlan") ||
-                    name.startsWith("wifi") ||
+                    name.startsWith("ap") ||
                     name.startsWith("softap") ||
-                    name.startsWith("p2p") ||
-                    name.startsWith("rndis") ||
-                    name.startsWith("eth")
-                iface.isUp && !iface.isLoopback && !isCellularOrTunnel && isWifiOrHotspot
+                    name.startsWith("wifi") ||
+                    name.startsWith("p2p")
+                val isUpSafe = runCatching { iface.isUp }.getOrDefault(true)
+                val isLoopbackSafe = runCatching { iface.isLoopback }.getOrDefault(false)
+                isUpSafe && !isLoopbackSafe && !isCellularOrVirtual && isWifiOrSoftAp
             }
-            wifiIfaces.firstNotNullOfOrNull { iface ->
-                iface.inetAddresses.toList()
-                    .filterIsInstance<Inet4Address>()
-                    .firstOrNull { !it.isLoopbackAddress && it.hostAddress != "0.0.0.0" }
-                    ?.hostAddress
+
+            // Prefer 192.168.x.x / 172.16-31.x.x first (standard Wi-Fi & Android Hotspot subnets),
+            // then allow 10.x.x.x only if it is on a genuine wlan/ap interface.
+            val ifaceAddresses = wifiOrHotspotIfaces.flatMap { iface ->
+                iface.inetAddresses.toList().filterIsInstance<Inet4Address>()
+            }.filter { addr ->
+                !addr.isLoopbackAddress &&
+                    !addr.isLinkLocalAddress &&
+                    addr.hostAddress != "0.0.0.0" &&
+                    addr.isSiteLocalAddress
             }
+
+            val preferredLanIp = ifaceAddresses.firstOrNull { addr ->
+                val b0 = addr.address[0].toInt() and 0xFF
+                val b1 = addr.address[1].toInt() and 0xFF
+                (b0 == 192 && b1 == 168) || (b0 == 172 && b1 in 16..31)
+            } ?: ifaceAddresses.firstOrNull()
+
+            if (preferredLanIp?.hostAddress != null) {
+                return preferredLanIp.hostAddress
+            }
+
+            // 3. Fallback to WifiManager.connectionInfo when netlink interface listing is restricted
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val ipInt = wm?.connectionInfo?.ipAddress ?: 0
+            if (ipInt != 0) {
+                val b1 = ipInt and 0xFF
+                val b2 = (ipInt shr 8) and 0xFF
+                val b3 = (ipInt shr 16) and 0xFF
+                val b4 = (ipInt shr 24) and 0xFF
+                val formatted = "$b1.$b2.$b3.$b4"
+                if (formatted != "0.0.0.0" && formatted != "127.0.0.1") {
+                    return formatted
+                }
+            }
+
+            null
         } catch (e: Exception) {
             MisuLogger.logError("WIFI_IP", "Failed to resolve Wi-Fi interface IPv4: ${e.message}")
             null

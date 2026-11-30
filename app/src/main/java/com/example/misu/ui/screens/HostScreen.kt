@@ -363,12 +363,13 @@ fun HostScreen(
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = stringResource(id = R.string.host_qr_title),
-                                style = MaterialTheme.typography.titleMedium
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f)
                             )
                             val remSec = sessionState.qrRemainingSeconds
                             val isExpiredOrUsed = qrPayload == null || remSec <= 0 || qrPayload.consumed
@@ -383,7 +384,8 @@ fun HostScreen(
                                                 id = R.string.host_qr_expires_in,
                                                 formatDurationText(remSec * 1000L)
                                             )
-                                        }
+                                        },
+                                        maxLines = 1
                                     )
                                 }
                             )
