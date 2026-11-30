@@ -68,6 +68,7 @@
     <string name="player_sync_synced">সিঙ্কড (%1$d ms)</string>
     <string name="player_sync_syncing">সিঙ্ক হচ্ছে (%1$d ms • %2$sx)</string>
     <string name="player_sync_out_of_sync">সিঙ্কের বাইরে (%1$d ms)</string>
+    <string name="player_device_single">১টি ফোন</string>
     <string name="player_devices_chip">%1$dটি ফোন</string>
     <string name="player_client_disabled_notice">সব ফোনের সিঙ্ক ঠিক রাখতে প্লেব্যাক কন্ট্রোল কেবল হোস্ট ফোন থেকে নিয়ন্ত্রিত হয়।</string>
     <string name="player_volume_label">ফোনের ভলিউম</string>
@@ -83,6 +84,7 @@
     <string name="settings_latency_title">অডিও আউটপুট ল্যাটেন্সি অফসেট</string>
     <string name="settings_latency_desc">আপনার ফোনের স্পিকারের হার্ডওয়্যার ডিলে সমন্বয় করতে স্লাইডার সরান (-300 ms থেকে +300 ms)।</string>
     <string name="settings_test_beep">টেস্ট বিপ (Test Beep)</string>
+    <string name="settings_reset_latency">রিসেট (0 ms)</string>
     <string name="settings_theme_title">থিম</string>
     <string name="settings_theme_system">সিস্টেম ডিফল্ট</string>
     <string name="settings_theme_light">লাইট</string>

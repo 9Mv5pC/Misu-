@@ -1,8 +1,5 @@
 package com.example.misu.coresync
 
-/**
- * Test-only controllable clock. Lives in src/test so it can never ship in the APK.
- */
 class FakeMonotonicClock(initialNanos: Long = 1_000_000_000L) : MonotonicClock {
     private var currentNanos: Long = initialNanos
 

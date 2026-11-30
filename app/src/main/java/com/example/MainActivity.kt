@@ -2,12 +2,17 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.AssetManager
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -51,6 +56,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * ContextWrapper that preserves the underlying ComponentActivity chain (for ActivityResultRegistryOwner,
+ * LifecycleOwner, Window, and startActivity) while delegating resources/assets to a locale-specific configuration context.
+ */
+private class LocalizedActivityContextWrapper(
+    base: Context,
+    private val localizedDelegate: Context
+) : ContextWrapper(base) {
+    override fun getResources(): Resources = localizedDelegate.resources
+    override fun getAssets(): AssetManager = localizedDelegate.assets
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 @Composable
 fun MisuPlayerApp(
     misuViewModel: MisuViewModel = viewModel()
@@ -60,6 +83,7 @@ fun MisuPlayerApp(
     val logEntries by misuViewModel.debugLogs.collectAsStateWithLifecycle()
     val volumeFraction by misuViewModel.volumeFraction.collectAsStateWithLifecycle()
     val baseContext = LocalContext.current
+    val activityRegistryOwner = LocalActivityResultRegistryOwner.current
 
     val isDark = when (settingsState.themePreference) {
         ThemePreference.DARK -> true
@@ -72,11 +96,12 @@ fun MisuPlayerApp(
         Locale.setDefault(locale)
         val config = Configuration(baseContext.resources.configuration)
         config.setLocale(locale)
-        baseContext.createConfigurationContext(config)
+        val configContext = baseContext.createConfigurationContext(config)
+        LocalizedActivityContextWrapper(baseContext, configContext)
     }
 
     DisposableEffect(baseContext, settingsState.keepScreenOn) {
-        val activity = baseContext as? Activity
+        val activity = baseContext.findActivity()
         if (settingsState.keepScreenOn) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -111,7 +136,16 @@ fun MisuPlayerApp(
         }
     }
 
-    CompositionLocalProvider(LocalContext provides localizedContext) {
+    val providedValues = if (activityRegistryOwner != null) {
+        arrayOf(
+            LocalContext provides localizedContext,
+            LocalActivityResultRegistryOwner provides activityRegistryOwner
+        )
+    } else {
+        arrayOf(LocalContext provides localizedContext)
+    }
+
+    CompositionLocalProvider(*providedValues) {
         MyApplicationTheme(
             darkTheme = isDark,
             dynamicColor = true
@@ -172,7 +206,9 @@ fun MisuPlayerApp(
                         onRejectRequest = misuViewModel::rejectJoinRequest,
                         onKickPeer = misuViewModel::kickPeer,
                         onStartPlayingClick = { forceAnyway: Boolean ->
-                            misuViewModel.hostPlaySynchronized(forceStartAnyway = forceAnyway)
+                            if (!sessionState.isPlaying || sessionState.connectedPeers.isNotEmpty()) {
+                                misuViewModel.hostPlaySynchronized(forceStartAnyway = forceAnyway)
+                            }
                             navController.navigate(MisuRoutes.PLAYER)
                         },
                         onNavigateBack = {

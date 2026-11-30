@@ -88,9 +88,9 @@ class ClosedSessionSecurityManager(
     // Rate limiting: max 5 handshakes / min / IP
     private val ipHandshakeHistory = HashMap<String, MutableList<Long>>()
 
-    // Ephemeral self-signed TLS 1.3 KeyPair + X509Certificate
-    private lateinit var tlsKeyPair: KeyPair
-    private lateinit var tlsCertificate: X509Certificate
+    // Ephemeral self-signed TLS 1.3 KeyPair + X509Certificate (generated off Main Thread when hosting)
+    private var tlsKeyPair: KeyPair? = null
+    private var tlsCertificate: X509Certificate? = null
     var tlsCertSha256: String = ""
         private set
 
@@ -99,17 +99,23 @@ class ClosedSessionSecurityManager(
     val localPublicKeyHex: String by lazy { deviceIdentityKeyPair.public.encoded.toHex() }
 
     init {
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
-        generateEphemeralSelfSignedTlsCertificate()
         deriveInitialSessionKeys()
     }
 
+    @Synchronized
+    private fun ensureBouncyCastleProvider() {
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            Security.addProvider(BouncyCastleProvider())
+        }
+    }
+
+    @Synchronized
     private fun generateEphemeralSelfSignedTlsCertificate() {
+        ensureBouncyCastleProvider()
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), secureRandom)
-        tlsKeyPair = kpg.generateKeyPair()
+        val kp = kpg.generateKeyPair()
+        tlsKeyPair = kp
 
         val now = clockEpochMsProvider()
         val notBefore = Date(now - 60_000L)
@@ -123,22 +129,34 @@ class ClosedSessionSecurityManager(
             notBefore,
             notAfter,
             subject,
-            tlsKeyPair.public
+            kp.public
         )
-        val signer = JcaContentSignerBuilder("SHA256withECDSA").build(tlsKeyPair.private)
+        val signer = JcaContentSignerBuilder("SHA256withECDSA").build(kp.private)
         val certHolder = certBuilder.build(signer)
-        tlsCertificate = JcaX509CertificateConverter().getCertificate(certHolder)
-        tlsCertSha256 = sha256Hex(tlsCertificate.encoded)
+        val cert = JcaX509CertificateConverter().getCertificate(certHolder)
+        tlsCertificate = cert
+        tlsCertSha256 = sha256Hex(cert.encoded)
+    }
+
+    @Synchronized
+    private fun ensureTlsCertificateInitialized() {
+        if (tlsKeyPair == null || tlsCertificate == null) {
+            generateEphemeralSelfSignedTlsCertificate()
+        }
     }
 
     /**
      * Builds the Host's SSLContext using the ephemeral self-signed X.509 certificate.
      */
+    @Synchronized
     fun createHostSslContext(): SSLContext {
+        ensureTlsCertificateInitialized()
+        val kp = checkNotNull(tlsKeyPair)
+        val cert = checkNotNull(tlsCertificate)
         val ks = KeyStore.getInstance(KeyStore.getDefaultType())
         ks.load(null, null)
         val password = "misu".toCharArray()
-        ks.setKeyEntry("host_tls", tlsKeyPair.private, password, arrayOf(tlsCertificate))
+        ks.setKeyEntry("host_tls", kp.private, password, arrayOf(cert))
 
         val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
         kmf.init(ks, password)

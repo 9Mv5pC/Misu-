@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.misuplayer.qxkrvn"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 10509
+    versionName = "1.05.9"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

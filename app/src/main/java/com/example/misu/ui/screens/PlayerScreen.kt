@@ -432,7 +432,11 @@ private fun PlayerMainDeck(
             },
             label = {
                 Text(
-                    text = stringResource(id = R.string.player_devices_chip, totalDeviceCount),
+                    text = if (totalDeviceCount == 1) {
+                        stringResource(id = R.string.player_device_single)
+                    } else {
+                        stringResource(id = R.string.player_devices_chip, totalDeviceCount)
+                    },
                     style = MaterialTheme.typography.labelLarge
                 )
             },
@@ -461,10 +465,18 @@ private fun PlayerMainDeck(
     // 4. Seek Slider with Times
     val durationMs = sessionState.trackDurationMs.coerceAtLeast(1L)
     val currentPosMs = sessionState.playbackPositionMs.coerceIn(0L, durationMs)
+    var sliderDragPosMs by remember { mutableStateOf<Float?>(null) }
+    val displayedPosMs = sliderDragPosMs?.toLong()?.coerceIn(0L, durationMs) ?: currentPosMs
     Column {
         Slider(
-            value = currentPosMs.toFloat(),
-            onValueChange = { onSeek(it.toLong()) },
+            value = sliderDragPosMs ?: currentPosMs.toFloat(),
+            onValueChange = { sliderDragPosMs = it },
+            onValueChangeFinished = {
+                sliderDragPosMs?.let { dragged ->
+                    onSeek(dragged.toLong().coerceIn(0L, durationMs))
+                }
+                sliderDragPosMs = null
+            },
             valueRange = 0f..durationMs.toFloat(),
             enabled = !isClient && track != null,
             modifier = Modifier
@@ -476,7 +488,7 @@ private fun PlayerMainDeck(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = formatDurationText(currentPosMs),
+                text = formatDurationText(displayedPosMs),
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -41,9 +41,10 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext: Context = application.applicationContext
     private val settingsRepository = SettingsRepository(appContext)
 
-    // Fallback orchestrator until MisuPlaybackService finishes starting, or during JVM unit tests
+    // Reuse MisuPlaybackService orchestrator if already initialized, or fallback until service starts
     private var activeOrchestrator: MisuSessionOrchestrator =
-        MisuSessionOrchestrator(appContext, viewModelScope, exoPlayerProvider = { null })
+        MisuPlaybackService.sharedOrchestratorFlow.value
+            ?: MisuSessionOrchestrator(appContext, viewModelScope, exoPlayerProvider = { null })
 
     private var stateForwardJob: Job? = null
 
@@ -102,13 +103,20 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setDeviceVolumeFraction(fraction: Float) {
         val clamped = fraction.coerceIn(0f, 1f)
-        _volumeFraction.value = clamped
-        val am = audioManager ?: return
+        val am = audioManager
+        if (am == null) {
+            _volumeFraction.value = clamped
+            return
+        }
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val target = (clamped * max).toInt().coerceIn(0, max)
-        runCatching {
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (target != current) {
+            runCatching {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            }
         }
+        _volumeFraction.value = readCurrentVolumeFraction()
     }
 
     // Host actions

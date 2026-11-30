@@ -68,6 +68,7 @@
     <string name="player_sync_synced">Synced (%1$d ms)</string>
     <string name="player_sync_syncing">Syncing (%1$d ms • %2$sx)</string>
     <string name="player_sync_out_of_sync">Out of Sync (%1$d ms)</string>
+    <string name="player_device_single">1 Device</string>
     <string name="player_devices_chip">%1$d Devices</string>
     <string name="player_client_disabled_notice">Playback controls are managed by the Host so all phones remain synchronized.</string>
     <string name="player_volume_label">Device Volume</string>
@@ -83,6 +84,7 @@
     <string name="settings_latency_title">Audio Output Latency Offset</string>
     <string name="settings_latency_desc">Adjusts local scheduled playback trigger time (-300 ms to +300 ms) to match your phone speaker hardware.</string>
     <string name="settings_test_beep">Test Beep</string>
+    <string name="settings_reset_latency">Reset (0 ms)</string>
     <string name="settings_theme_title">Theme</string>
     <string name="settings_theme_system">System Default</string>
     <string name="settings_theme_light">Light</string>

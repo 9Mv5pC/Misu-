@@ -546,27 +546,41 @@ class WifiNetworkHelper(private val context: Context) {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     /**
-     * Returns the real IPv4 address of the active Wi-Fi interface (`wlan0` / `ap0` / `wifi0`),
-     * or null if Wi-Fi / hotspot is not connected. Never returns 0.0.0.0.
+     * Returns the real IPv4 address of the active Wi-Fi or Hotspot/SoftAP interface
+     * (`wlan*` / `ap*` / `swlan*` / `wifi*` / `softap*` / `p2p*` / `rndis*` / `eth*`),
+     * or null if neither Wi-Fi nor Hotspot is connected. Never falls back to cellular (`rmnet*` / `ccmni*`).
      */
     fun resolveWifiInterfaceIpv4(): String? {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             val wifiIfaces = interfaces.filter { iface ->
-                iface.isUp && !iface.isLoopback &&
-                    (iface.name.startsWith("wlan", ignoreCase = true) ||
-                        iface.name.startsWith("ap", ignoreCase = true) ||
-                        iface.name.startsWith("wifi", ignoreCase = true) ||
-                        iface.name.startsWith("eth", ignoreCase = true))
+                val name = iface.name.lowercase()
+                val isCellularOrTunnel = name.startsWith("rmnet") ||
+                    name.startsWith("ccmni") ||
+                    name.startsWith("pdp") ||
+                    name.startsWith("wwan") ||
+                    name.startsWith("clat") ||
+                    name.startsWith("tun") ||
+                    name.startsWith("ppp") ||
+                    name.startsWith("dummy")
+                val isWifiOrHotspot = name.startsWith("wlan") ||
+                    name.startsWith("ap") ||
+                    name.startsWith("swlan") ||
+                    name.startsWith("wifi") ||
+                    name.startsWith("softap") ||
+                    name.startsWith("p2p") ||
+                    name.startsWith("rndis") ||
+                    name.startsWith("eth")
+                iface.isUp && !iface.isLoopback && !isCellularOrTunnel && isWifiOrHotspot
             }
-            val candidateIfaces = if (wifiIfaces.isNotEmpty()) wifiIfaces else interfaces.filter { it.isUp && !it.isLoopback }
-            candidateIfaces.firstNotNullOfOrNull { iface ->
+            wifiIfaces.firstNotNullOfOrNull { iface ->
                 iface.inetAddresses.toList()
                     .filterIsInstance<Inet4Address>()
                     .firstOrNull { !it.isLoopbackAddress && it.hostAddress != "0.0.0.0" }
                     ?.hostAddress
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            MisuLogger.logError("WIFI_IP", "Failed to resolve Wi-Fi interface IPv4: ${e.message}")
             null
         }
     }
@@ -694,7 +708,8 @@ class WifiNetworkHelper(private val context: Context) {
                 s.connect(InetSocketAddress(hostIp, port), timeoutMs)
                 true
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            MisuLogger.logInfo("NSD_PROBE", "TCP probe to $hostIp:$port failed: ${e.message}")
             false
         }
     }

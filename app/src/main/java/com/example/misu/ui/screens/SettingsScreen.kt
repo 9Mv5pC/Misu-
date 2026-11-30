@@ -1,6 +1,9 @@
 package com.example.misu.ui.screens
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -37,17 +40,28 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.misu.data.PersistedSettings
 import com.example.misu.model.AppLanguage
 import com.example.misu.model.ThemePreference
+import com.example.misu.util.MisuLogger
 import kotlin.math.roundToInt
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
 
 /**
  * Screen 5 — SettingsScreen:
@@ -74,7 +88,20 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scrollState = rememberScrollState()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRefreshBatteryStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -183,7 +210,7 @@ fun SettingsScreen(
                                     .height(48.dp)
                                     .testTag("settings_reset_latency_button")
                             ) {
-                                Text(text = "0 ms")
+                                Text(text = stringResource(id = R.string.settings_reset_latency))
                             }
                         }
                     }
@@ -345,13 +372,29 @@ fun SettingsScreen(
 
                         Button(
                             onClick = {
+                                val hostActivity = context.findHostActivity()
+                                val targetContext: Context = hostActivity ?: context
                                 val directIntent = Intent(
                                     Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                                     Uri.parse("package:${context.packageName}")
-                                )
-                                val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                runCatching { context.startActivity(directIntent) }
-                                    .onFailure { runCatching { context.startActivity(listIntent) } }
+                                ).apply {
+                                    if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                    if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                val appDetailsIntent = Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:${context.packageName}")
+                                ).apply {
+                                    if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                runCatching { targetContext.startActivity(directIntent) }
+                                    .recoverCatching { targetContext.startActivity(listIntent) }
+                                    .recoverCatching { targetContext.startActivity(appDetailsIntent) }
+                                    .onFailure { e ->
+                                        MisuLogger.logError("SETTINGS", "Unable to open battery optimization settings: ${e.message}")
+                                    }
                                 onRefreshBatteryStatus()
                             },
                             modifier = Modifier

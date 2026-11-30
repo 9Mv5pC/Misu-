@@ -237,11 +237,13 @@ class MisuSessionOrchestrator(
             val boundPort = portResult.getOrThrow()
             val sessionId = "misu-" + UUID.randomUUID().toString().replace("-", "").take(10)
             val rotatingNsd = wifiHelper.generateRotatingNsdId()
-            val (qr, pin) = securityManager.initializeNewHostSession(
-                hostWifiIp = wifiIp,
-                port = boundPort,
-                sessionId = sessionId
-            )
+            val (qr, pin) = withContext(Dispatchers.Default) {
+                securityManager.initializeNewHostSession(
+                    hostWifiIp = wifiIp,
+                    port = boundPort,
+                    sessionId = sessionId
+                )
+            }
 
             wifiHelper.startNsdAdvertising(rotatingNsd, boundPort)
             stateMachine.reset()
@@ -278,30 +280,41 @@ class MisuSessionOrchestrator(
 
     /**
      * Refreshes the Host's single-use 3-minute QR code and generates a fresh 6-digit SRP-6a PIN.
+     * If the Wi-Fi / Hotspot interface IP changed or the server was not yet bound, re-binds the server.
      */
     fun refreshHostQrAndPin() {
         val current = _sessionState.value
-        val wifiIp = current.wifiIpAddress ?: wifiHelper.resolveWifiInterfaceIpv4() ?: return
-        val port = current.boundPort.takeIf { it > 0 } ?: return
+        val latestWifiIp = wifiHelper.resolveWifiInterfaceIpv4()
+        if (current.boundPort <= 0 || (!latestWifiIp.isNullOrBlank() && latestWifiIp != current.wifiIpAddress)) {
+            startHostSession()
+            return
+        }
+        val wifiIp = latestWifiIp ?: current.wifiIpAddress ?: return
+        val port = current.boundPort
         val sessionId = current.sessionId.ifEmpty { "misu-" + UUID.randomUUID().toString().take(8) }
 
-        val (qr, pin) = securityManager.initializeNewHostSession(
-            hostWifiIp = wifiIp,
-            port = port,
-            sessionId = sessionId
-        )
-        _sessionState.update {
-            it.copy(
-                qrPayload = qr,
-                qrRemainingSeconds = 180,
-                pakePinCode = pin,
-                pakeFailedAttempts = 0,
-                pakePinLocked = false,
-                certSha256 = securityManager.tlsCertSha256,
-                errorMessage = null
-            )
+        scope.launch {
+            val (qr, pin) = withContext(Dispatchers.Default) {
+                securityManager.initializeNewHostSession(
+                    hostWifiIp = wifiIp,
+                    port = port,
+                    sessionId = sessionId
+                )
+            }
+            _sessionState.update {
+                it.copy(
+                    wifiIpAddress = wifiIp,
+                    qrPayload = qr,
+                    qrRemainingSeconds = 180,
+                    pakePinCode = pin,
+                    pakeFailedAttempts = 0,
+                    pakePinLocked = false,
+                    certSha256 = securityManager.tlsCertSha256,
+                    errorMessage = null
+                )
+            }
+            startQrExpiryCountdown()
         }
-        startQrExpiryCountdown()
     }
 
     fun setJoinWindowOpen(open: Boolean) {
@@ -1763,7 +1776,7 @@ class MisuSessionOrchestrator(
                 Thread.currentThread().priority = Thread.MAX_PRIORITY
                 while (isActive && SystemMonotonicClock.elapsedRealtimeNanos() < targetLocalMonotonicNanos) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        Thread.onSpinWait() // API 33+; on older devices the loop just spins
+                        Thread.onSpinWait()
                     }
                 }
             } finally {
