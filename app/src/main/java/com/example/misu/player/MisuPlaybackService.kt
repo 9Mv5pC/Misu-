@@ -441,7 +441,7 @@ class MisuSessionOrchestrator(
             val peer = ConnectedPeer(
                 deviceId = request.deviceId,
                 deviceName = request.deviceName,
-                phase = if (state.currentTrack != null) ProtocolPhase.LOADING else ProtocolPhase.READY,
+                phase = if (state.currentTrack != null) ProtocolPhase.LOADING else ProtocolPhase.PAIRING,
                 sasCode = request.sasCode,
                 publicKeyHex = request.publicKeyHex,
                 lastHeartbeatNanos = SystemMonotonicClock.elapsedRealtimeNanos()
@@ -767,7 +767,11 @@ class MisuSessionOrchestrator(
                     phase = ProtocolPhase.PAIRING,
                     sessionId = qr.sessionId,
                     clientJoinStep = ClientJoinStep.CONNECTING,
-                    errorMessage = null
+                    errorMessage = null,
+                    clientSasCode = "",
+                    clientDownloadPercent = 0,
+                    clientDownloadedBytes = 0L,
+                    clientTotalBytes = 0L
                 )
             }
 
@@ -847,7 +851,11 @@ class MisuSessionOrchestrator(
                     role = SessionRole.CLIENT,
                     phase = ProtocolPhase.PAIRING,
                     clientJoinStep = ClientJoinStep.CONNECTING,
-                    errorMessage = null
+                    errorMessage = null,
+                    clientSasCode = "",
+                    clientDownloadPercent = 0,
+                    clientDownloadedBytes = 0L,
+                    clientTotalBytes = 0L
                 )
             }
 
@@ -1347,7 +1355,8 @@ class MisuSessionOrchestrator(
                     it.copy(
                         sessionId = sessionId,
                         sessionEpoch = epoch,
-                        certSha256 = certSha256
+                        certSha256 = certSha256,
+                        clientJoinStep = ClientJoinStep.APPROVED
                     )
                 }
 

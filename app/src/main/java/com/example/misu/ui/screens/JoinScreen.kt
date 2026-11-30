@@ -11,6 +11,10 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import android.util.Size
+import com.example.misu.util.MisuLogger
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Arrangement
@@ -526,6 +530,13 @@ fun JoinScreen(
                             isCompleted = step.ordinal > ClientJoinStep.VERIFYING.ordinal && step != ClientJoinStep.FAILED,
                             isActive = step == ClientJoinStep.VERIFYING
                         )
+                        if (step == ClientJoinStep.APPROVED) {
+                            Text(
+                                text = stringResource(id = R.string.join_step_approved_waiting),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         JoinProgressStepRow(
                             label = stringResource(
                                 id = R.string.join_step_downloading,
@@ -627,6 +638,7 @@ private fun RealCameraXZxingQrScanner(
         val reader = MultiFormatReader().apply {
             val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java)
             hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
+            hints[DecodeHintType.TRY_HARDER] = true
             setHints(hints)
         }
 
@@ -637,7 +649,17 @@ private fun RealCameraXZxingQrScanner(
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
 
+                // Dense QR codes (secret + cert hash) need far more than the 640x480 default
+                val resolutionSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(1920, 1080),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                        )
+                    )
+                    .build()
                 val imageAnalysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(resolutionSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
 
@@ -646,10 +668,20 @@ private fun RealCameraXZxingQrScanner(
                         if (!hasEmittedResult && imageProxy.planes.isNotEmpty()) {
                             val plane = imageProxy.planes[0]
                             val buffer = plane.buffer
-                            val data = ByteArray(buffer.remaining())
-                            buffer.get(data)
                             val width = imageProxy.width
                             val height = imageProxy.height
+                            val rowStride = plane.rowStride
+                            // Copy the Y plane honoring row stride (padding bytes garble the image otherwise)
+                            val data = ByteArray(width * height)
+                            buffer.rewind()
+                            if (rowStride == width) {
+                                buffer.get(data, 0, width * height)
+                            } else {
+                                for (row in 0 until height) {
+                                    buffer.position(row * rowStride)
+                                    buffer.get(data, row * width, width)
+                                }
+                            }
                             val source = PlanarYUVLuminanceSource(
                                 data,
                                 width,
@@ -671,6 +703,8 @@ private fun RealCameraXZxingQrScanner(
                                     ContextCompat.getMainExecutor(context).execute {
                                         onQrPayloadDecoded(parsed.getOrThrow())
                                     }
+                                } else {
+                                    MisuLogger.logError("QR_SCAN", "QR decoded but payload rejected: ${parsed.exceptionOrNull()?.message}")
                                 }
                             }
                         }
@@ -686,6 +720,8 @@ private fun RealCameraXZxingQrScanner(
                     preview,
                     imageAnalysis
                 )
+            }.onFailure {
+                MisuLogger.logError("QR_SCAN", "Camera setup failed: ${it.message}")
             }
         }
 

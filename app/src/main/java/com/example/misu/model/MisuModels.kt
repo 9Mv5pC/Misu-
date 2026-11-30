@@ -168,6 +168,7 @@ enum class ClientJoinStep {
     IDLE,
     CONNECTING,
     VERIFYING,
+    APPROVED,
     DOWNLOADING,
     READY,
     FAILED

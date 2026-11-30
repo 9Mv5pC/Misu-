@@ -58,6 +58,7 @@
     <string name="join_pin_locked_error">PIN locked by Host after 3 wrong attempts. Ask Host to refresh the QR code.</string>
     <string name="join_step_connecting">1. Connecting to TLS 1.3 Host Socket</string>
     <string name="join_step_verifying">2. Verifying PAKE / QR Challenge &amp; Waiting for Host SAS (%1$s)</string>
+    <string name="join_step_approved_waiting">Approved by host. Waiting for the host to choose a song...</string>
     <string name="join_step_downloading">3. Downloading &amp; Verifying SHA-256 (%1$d%% • %2$s)</string>
     <string name="join_step_ready">4. Codec &amp; ExoPlayer Verified — READY</string>
     <string name="join_cancel_action">Cancel</string>

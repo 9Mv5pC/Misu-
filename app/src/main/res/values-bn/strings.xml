@@ -58,6 +58,7 @@
     <string name="join_pin_locked_error">৩ বার ভুল পিন দেওয়ায় পিন লক হয়েছে। হোস্টকে নতুন QR তৈরি করতে বলুন।</string>
     <string name="join_step_connecting">১. TLS 1.3 হোস্ট সার্ভারের সাথে সংযোগ হচ্ছে</string>
     <string name="join_step_verifying">২. PAKE / QR যাচাই ও হোস্ট অনুমোদনের অপেক্ষা (SAS: %1$s)</string>
+    <string name="join_step_approved_waiting">হোস্ট অনুমোদন করেছে। হোস্ট গান বাছাই করার অপেক্ষা...</string>
     <string name="join_step_downloading">৩. ফাইল ডাউনলোড ও SHA-256 যাচাই (%1$d%% • %2$s)</string>
     <string name="join_step_ready">৪. কোডেক ও ExoPlayer যাচাই সম্পন্ন — READY</string>
     <string name="join_cancel_action">বাতিল</string>
