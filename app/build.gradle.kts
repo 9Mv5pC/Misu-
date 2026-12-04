@@ -28,39 +28,32 @@ android {
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
-    create("release") {
-      val propsFile = rootProject.file("keystore.properties")
-      if (propsFile.exists()) {
-        val props = Properties().apply { FileInputStream(propsFile).use { load(it) } }
-        props.getProperty("storeFile")?.takeIf { it.isNotBlank() }?.let {
-          storeFile = rootProject.file(it.trim())
+        getByName("debug") {
+            val debugKs = rootProject.file("debug.keystore")
+            if (debugKs.exists()) {
+                storeFile = debugKs
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
-        storePassword = props.getProperty("storePassword")
-        keyAlias = props.getProperty("keyAlias")?.trim()
-        keyPassword = props.getProperty("keyPassword")
-      } else {
-        val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-        storeFile = file(keystorePath)
-        storePassword = System.getenv("STORE_PASSWORD")
-        keyAlias = "upload"
-        keyPassword = System.getenv("KEY_PASSWORD")
-      }
-      enableV1Signing = true
-      enableV2Signing = true
-      enableV3Signing = true
-      enableV4Signing = false
+        create("release") {
+            val envKsPath = System.getenv("KEYSTORE_PATH")
+            val propsFile = rootProject.file("keystore.properties")
+            if (!envKsPath.isNullOrBlank()) {
+                storeFile = file(envKsPath)
+                storePassword = System.getenv("STORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS") ?: "misu-key"
+                keyPassword = System.getenv("KEY_PASSWORD")
+            } else if (propsFile.exists()) {
+                val props = Properties().apply { load(FileInputStream(propsFile)) }
+                storeFile = rootProject.file(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            }
+        }
     }
-    create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
-      storePassword = "android"
-      keyAlias = "androiddebugkey"
-      keyPassword = "android"
-      enableV1Signing = true
-      enableV2Signing = true
-      enableV3Signing = true
-      enableV4Signing = false
-    }
-  }
 
   buildTypes {
     release {
