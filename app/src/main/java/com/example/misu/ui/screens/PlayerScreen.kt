@@ -22,10 +22,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.misu.model.SessionRole
 import com.example.misu.model.SessionState
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -164,7 +165,7 @@ fun PlayerScreen(
                     },
                     supportingContent = {
                         Text(
-                            text = "Sync error: ${"%.1f".format(sessionState.syncErrorMs)} ms • Speed: ${"%.2f".format(sessionState.playbackSpeed)}x",
+                            text = "Sync error: ${"%.1f".format(Locale.US, sessionState.syncErrorMs)} ms • Speed: ${"%.2f".format(Locale.US, sessionState.playbackSpeed)}x",
                             style = MaterialTheme.typography.bodyLarge
                         )
                     }
@@ -179,7 +180,7 @@ fun PlayerScreen(
                         },
                         supportingContent = {
                             Text(
-                                text = "${peer.phase.name} • Sync error: ${"%.1f".format(peer.syncErrorMs)} ms • RTT: ${"%.1f".format(peer.minRttMs)} ms",
+                                text = "${peer.phase.name} • Sync error: ${"%.1f".format(Locale.US, peer.syncErrorMs)} ms • RTT: ${"%.1f".format(Locale.US, peer.minRttMs)} ms",
                                 style = MaterialTheme.typography.bodyLarge
                             )
                         }
@@ -220,7 +221,7 @@ fun PlayerScreen(
                             .testTag("player_end_or_leave_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ExitToApp,
+                            imageVector = Icons.AutoMirrored.Filled.ExitToApp,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
@@ -295,14 +296,14 @@ fun PlayerScreen(
                                     Text("${sessionState.localDeviceName} (${sessionState.role.name})")
                                 },
                                 supportingContent = {
-                                    Text("Sync error: ${"%.1f".format(sessionState.syncErrorMs)} ms")
+                                    Text("Sync error: ${"%.1f".format(Locale.US, sessionState.syncErrorMs)} ms")
                                 }
                             )
                             sessionState.connectedPeers.forEach { peer ->
                                 ListItem(
                                     headlineContent = { Text(peer.deviceName) },
                                     supportingContent = {
-                                        Text("${peer.phase.name} • ${"%.1f".format(peer.syncErrorMs)} ms")
+                                        Text("${peer.phase.name} • ${"%.1f".format(Locale.US, peer.syncErrorMs)} ms")
                                     }
                                 )
                             }
@@ -355,7 +356,7 @@ private fun PlayerMainDeck(
     onVolumeChange: (Float) -> Unit
 ) {
     val track = sessionState.currentTrack
-    val embeddedBitmap = remember(track?.embeddedArtworkBytes) {
+    val embeddedBitmap = remember(track?.fileId, track?.sha256) {
         val bytes = track?.embeddedArtworkBytes ?: return@remember null
         runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
     }
@@ -398,7 +399,7 @@ private fun PlayerMainDeck(
             absErr <= 200 -> stringResource(
                 id = R.string.player_sync_syncing,
                 absErr,
-                "%.2f".format(sessionState.playbackSpeed)
+                "%.2f".format(Locale.US, sessionState.playbackSpeed)
             )
             else -> stringResource(id = R.string.player_sync_out_of_sync, absErr)
         }

@@ -7,6 +7,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,9 +23,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -200,7 +201,7 @@ fun SettingsScreen(
                                     .height(48.dp)
                                     .testTag("settings_test_beep_button")
                             ) {
-                                Icon(imageVector = Icons.Default.VolumeUp, contentDescription = null)
+                                Icon(imageVector = Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(text = stringResource(id = R.string.settings_test_beep))
                             }
@@ -376,7 +377,7 @@ fun SettingsScreen(
                                 val targetContext: Context = hostActivity ?: context
                                 val directIntent = Intent(
                                     Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                    Uri.parse("package:${context.packageName}")
+                                    "package:${context.packageName}".toUri()
                                 ).apply {
                                     if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
@@ -385,7 +386,7 @@ fun SettingsScreen(
                                 }
                                 val appDetailsIntent = Intent(
                                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                    Uri.parse("package:${context.packageName}")
+                                    "package:${context.packageName}".toUri()
                                 ).apply {
                                     if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }

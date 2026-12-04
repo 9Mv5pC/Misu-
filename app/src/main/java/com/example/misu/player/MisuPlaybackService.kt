@@ -9,9 +9,12 @@ import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Binder
 import android.os.Build
+import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -25,6 +28,7 @@ import androidx.media3.session.MediaSessionService
 import com.example.MainActivity
 import com.example.R
 import com.example.misu.coresecurity.ClosedSessionSecurityManager
+import com.example.misu.coresecurity.toHex
 import com.example.misu.coresync.ClockSyncEngine
 import com.example.misu.coresync.DriftController
 import com.example.misu.coresync.MisuProtocolStateMachine
@@ -45,10 +49,12 @@ import com.example.misu.model.TrackMetadata
 import com.example.misu.network.WifiNetworkHelper
 import com.example.misu.network.WifiTransport
 import com.example.misu.util.MisuLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -64,6 +70,7 @@ import org.bouncycastle.crypto.agreement.srp.SRP6Client
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -101,6 +108,10 @@ class MisuSessionOrchestrator(
     private var clientApprovedForReconnect: Boolean = false
     private var lastHostMessageReceivedNanos: Long = 0L
 
+    private var hostStartJob: Job? = null
+    private var clientJoinJob: Job? = null
+    private var clientLoadJob: Job? = null
+    private var clientClockSyncJob: Job? = null
     private var qrCountdownJob: Job? = null
     private var heartbeatLoopJob: Job? = null
     private var positionBroadcastJob: Job? = null
@@ -113,7 +124,7 @@ class MisuSessionOrchestrator(
     private val _sessionState = MutableStateFlow(
         SessionState(
             localDeviceId = "dev-" + UUID.randomUUID().toString().replace("-", "").take(10),
-            localDeviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
+            localDeviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase(Locale.ROOT) }} ${Build.MODEL}",
             wifiIpAddress = wifiHelper.resolveWifiInterfaceIpv4(),
             hardwareOutputLatencyMs = queryHardwareOutputLatencyMs(),
             batteryExemptionGranted = isIgnoringBatteryOptimizations()
@@ -131,7 +142,13 @@ class MisuSessionOrchestrator(
         }
         scope.launch {
             wifiTransport.incomingMessages.collect { (peerKey, msg) ->
-                handleIncomingMessage(peerKey, msg)
+                try {
+                    handleIncomingMessage(peerKey, msg)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    MisuLogger.logError("PROTOCOL", "Ignored malformed/error message ${msg.type}: ${e.message}")
+                }
             }
         }
         scope.launch {
@@ -213,7 +230,27 @@ class MisuSessionOrchestrator(
      * Starts a real Host session bound strictly to the Wi-Fi interface IP on a random port.
      */
     fun startHostSession() {
-        scope.launch {
+        hostStartJob?.cancel()
+        hostStartJob = scope.launch {
+            // Ensure any previous client state/timers/cache are cleaned before becoming Host
+            clientJoinJob?.cancel()
+            clientLoadJob?.cancel()
+            clientClockSyncJob?.cancel()
+            reconnectJob?.cancel()
+            scheduledPlayJob?.cancel()
+            heartbeatLoopJob?.cancel()
+            positionBroadcastJob?.cancel()
+            readyTimeoutJob?.cancel()
+            qrCountdownJob?.cancel()
+            clientApprovedForReconnect = false
+            pendingClientPin = ""
+            pendingClientQrSecretHex = ""
+            pendingClientCertPin = null
+            activeSrpClient = null
+            pendingPings.clear()
+            driftController.reset()
+            wifiHelper.stopNsdDiscovery()
+
             val wifiIp = wifiHelper.resolveWifiInterfaceIpv4()
             if (wifiIp.isNullOrBlank()) {
                 stateMachine.transitionTo(ProtocolPhase.ERROR)
@@ -281,6 +318,7 @@ class MisuSessionOrchestrator(
     /**
      * Refreshes the Host's single-use 3-minute QR code and generates a fresh 6-digit SRP-6a PIN.
      * If the Wi-Fi / Hotspot interface IP changed or the server was not yet bound, re-binds the server.
+     * Otherwise keeps the active TLS certificate and connected peers' AEAD keys intact.
      */
     fun refreshHostQrAndPin() {
         val current = _sessionState.value
@@ -295,7 +333,7 @@ class MisuSessionOrchestrator(
 
         scope.launch {
             val (qr, pin) = withContext(Dispatchers.Default) {
-                securityManager.initializeNewHostSession(
+                securityManager.refreshQrAndPinOnly(
                     hostWifiIp = wifiIp,
                     port = port,
                     sessionId = sessionId
@@ -328,8 +366,18 @@ class MisuSessionOrchestrator(
      */
     fun loadHostSafAudioFile(uri: Uri) {
         scope.launch {
+            scheduledPlayJob?.cancel()
+            driftController.reset()
             stateMachine.transitionTo(ProtocolPhase.LOADING)
-            _sessionState.update { it.copy(phase = ProtocolPhase.LOADING, errorMessage = null, readyWaitTimedOut = false) }
+            _sessionState.update {
+                it.copy(
+                    phase = ProtocolPhase.LOADING,
+                    playbackSpeed = 1.00f,
+                    syncErrorMs = 0.0,
+                    errorMessage = null,
+                    readyWaitTimedOut = false
+                )
+            }
 
             val importResult = trackRepository.importSafAudioUri(uri)
             if (importResult.isFailure) {
@@ -471,12 +519,12 @@ class MisuSessionOrchestrator(
                 payloadJson = approvedJson
             )
             wifiTransport.sendToPeer(request.deviceId, msg)
+            wifiTransport.promotePeerToActiveHeartbeatTimeout(request.deviceId)
 
-            // Late-joiner / active track handling: immediately send LOAD or STATE_SNAPSHOT
+            // Late-joiner / active track handling: send LOAD now; READY handler syncs playback position once downloaded
             val track = _sessionState.value.currentTrack
             if (track != null) {
                 sendLoadToPeer(request.deviceId, track)
-                sendStateSnapshotToPeer(request.deviceId)
                 startReadyWaitTimeoutTimer()
             }
         }
@@ -692,17 +740,38 @@ class MisuSessionOrchestrator(
 
     private fun switchQueueTrack(track: TrackMetadata, newIndex: Int) {
         scope.launch {
+            scheduledPlayJob?.cancel()
+            driftController.reset()
+            stateMachine.transitionTo(ProtocolPhase.LOADING)
             prepareTrackInExoPlayerAndWait(track)
-            _sessionState.update {
-                it.copy(
+            val hasPeers = _sessionState.value.connectedPeers.isNotEmpty()
+            stateMachine.transitionTo(if (hasPeers) ProtocolPhase.LOADING else ProtocolPhase.READY)
+            _sessionState.update { state ->
+                state.copy(
                     currentTrack = track,
                     currentQueueIndex = newIndex,
                     trackDurationMs = track.durationMs,
                     playbackPositionMs = 0L,
-                    isPlaying = false
+                    playbackSpeed = 1.00f,
+                    syncErrorMs = 0.0,
+                    isPlaying = false,
+                    phase = if (hasPeers) ProtocolPhase.LOADING else ProtocolPhase.READY,
+                    readyWaitTimedOut = false,
+                    connectedPeers = state.connectedPeers.map { peer ->
+                        peer.copy(
+                            phase = ProtocolPhase.LOADING,
+                            downloadProgressPercent = 0,
+                            bytesDownloaded = 0L,
+                            sha256Verified = false,
+                            codecVerified = false
+                        )
+                    }
                 )
             }
-            broadcastLoadToAllApprovedPeers(track)
+            if (hasPeers) {
+                broadcastLoadToAllApprovedPeers(track)
+                startReadyWaitTimeoutTimer()
+            }
         }
     }
 
@@ -746,7 +815,8 @@ class MisuSessionOrchestrator(
      * - Performs HMAC-SHA256 challenge-response (never sending the 128-bit secret in plaintext)
      */
     fun joinSessionWithQr(qr: QrPairingPayload) {
-        scope.launch {
+        clientJoinJob?.cancel()
+        clientJoinJob = scope.launch {
             val now = System.currentTimeMillis()
             if (qr.isExpired(now)) {
                 MisuLogger.logSecurity(false, "QR_JOIN", "Scanned QR code is expired")
@@ -756,6 +826,18 @@ class MisuSessionOrchestrator(
                         phase = ProtocolPhase.ERROR,
                         clientJoinStep = ClientJoinStep.FAILED,
                         errorMessage = "Scanned QR code has expired. Ask Host to refresh the QR code."
+                    )
+                }
+                return@launch
+            }
+            if (qr.certSha256.isBlank()) {
+                MisuLogger.logSecurity(false, "QR_JOIN", "Scanned QR code missing TLS certificate pin")
+                stateMachine.transitionTo(ProtocolPhase.ERROR)
+                _sessionState.update {
+                    it.copy(
+                        phase = ProtocolPhase.ERROR,
+                        clientJoinStep = ClientJoinStep.FAILED,
+                        errorMessage = "Invalid QR code: missing TLS certificate pin."
                     )
                 }
                 return@launch
@@ -824,7 +906,17 @@ class MisuSessionOrchestrator(
                 type = MessageType.HELLO,
                 payloadJson = helloPayload
             )
-            wifiTransport.sendToPeer("HOST", helloMsg)
+            val sendRes = wifiTransport.sendToPeer("HOST", helloMsg)
+            if (sendRes.isFailure) {
+                stateMachine.transitionTo(ProtocolPhase.ERROR)
+                _sessionState.update {
+                    it.copy(
+                        phase = ProtocolPhase.ERROR,
+                        clientJoinStep = ClientJoinStep.FAILED,
+                        errorMessage = sendRes.exceptionOrNull()?.message ?: "Failed to send HELLO"
+                    )
+                }
+            }
         }
     }
 
@@ -833,7 +925,8 @@ class MisuSessionOrchestrator(
      * The PIN is never transmitted over the wire.
      */
     fun joinSessionWithManualPin(hostIp: String, port: Int, pinCode: String) {
-        scope.launch {
+        clientJoinJob?.cancel()
+        clientJoinJob = scope.launch {
             val trimmedIp = hostIp.trim()
             val trimmedPin = pinCode.trim()
             if (trimmedIp.isEmpty() || port <= 0 || trimmedPin.length != 6) {
@@ -869,10 +962,9 @@ class MisuSessionOrchestrator(
                 )
             }
 
-            val connectResult = wifiTransport.connectToHost(
+            val connectResult = wifiTransport.connectToHostForPakeBootstrap(
                 hostIp = trimmedIp,
-                port = port,
-                expectedCertSha256 = null
+                port = port
             )
 
             if (connectResult.isFailure) {
@@ -909,7 +1001,18 @@ class MisuSessionOrchestrator(
                 type = MessageType.PAIR_PAKE_INIT,
                 payloadJson = pakeInitPayload
             )
-            wifiTransport.sendToPeer("HOST", msg)
+            val sendRes = wifiTransport.sendToPeer("HOST", msg)
+            if (sendRes.isFailure) {
+                stateMachine.transitionTo(ProtocolPhase.ERROR)
+                _sessionState.update {
+                    it.copy(
+                        phase = ProtocolPhase.ERROR,
+                        clientJoinStep = ClientJoinStep.FAILED,
+                        errorMessage = sendRes.exceptionOrNull()?.message ?: "Failed to initiate PAKE"
+                    )
+                }
+                return@launch
+            }
             _sessionState.update { it.copy(clientJoinStep = ClientJoinStep.VERIFYING) }
         }
     }
@@ -1111,6 +1214,7 @@ class MisuSessionOrchestrator(
                     return
                 }
 
+                val serverM2Hex = verifyResult.getOrThrow()
                 val pubKeyHex = pendingClientPublicKeys[clientDeviceId].orEmpty()
                 val deviceName = pendingClientNames[clientDeviceId] ?: clientDeviceId
                 val sas = securityManager.deriveFourDigitSas(
@@ -1139,9 +1243,48 @@ class MisuSessionOrchestrator(
                         seq = seqCounter.getAndIncrement(),
                         senderId = state.localDeviceId,
                         type = MessageType.PAIR_APPROVAL_WAIT,
-                        payloadJson = JSONObject().put("sasCode", sas).put("sessionId", state.sessionId).toString()
+                        payloadJson = JSONObject()
+                            .put("sasCode", sas)
+                            .put("sessionId", state.sessionId)
+                            .put("serverM2Hex", serverM2Hex)
+                            .toString()
                     )
                 )
+            }
+
+            MessageType.PAIR_RESUME -> {
+                if (!securityManager.isDeviceAllowlisted(clientDeviceId)) {
+                    sendPlainErrorAndClose(clientDeviceId, "Device not allowlisted")
+                    return
+                }
+                val json = JSONObject(msg.payloadJson)
+                val deviceName = json.optString("deviceName", pendingClientNames[clientDeviceId] ?: clientDeviceId)
+                val pubKeyHex = json.optString("publicKeyHex", pendingClientPublicKeys[clientDeviceId].orEmpty())
+                val sas = securityManager.deriveFourDigitSas(
+                    sessionId = state.sessionId,
+                    clientDeviceId = clientDeviceId,
+                    clientPublicKeyHex = pubKeyHex
+                )
+                val nowNanos = SystemMonotonicClock.elapsedRealtimeNanos()
+                _sessionState.update { current ->
+                    val existing = current.connectedPeers.find { it.deviceId == clientDeviceId }
+                    val updatedPeer = existing?.copy(lastHeartbeatNanos = nowNanos) ?: ConnectedPeer(
+                        deviceId = clientDeviceId,
+                        deviceName = deviceName,
+                        phase = if (current.currentTrack != null) current.phase else ProtocolPhase.PAIRING,
+                        sasCode = sas,
+                        publicKeyHex = pubKeyHex,
+                        lastHeartbeatNanos = nowNanos
+                    )
+                    current.copy(
+                        connectedPeers = current.connectedPeers.filterNot { it.deviceId == clientDeviceId } + updatedPeer
+                    )
+                }
+                MisuLogger.logSecurity(true, "PAIR_RESUME", "Resumed authenticated session for $clientDeviceId")
+                val track = _sessionState.value.currentTrack
+                if (track != null) {
+                    sendLoadToPeer(clientDeviceId, track)
+                }
             }
 
             MessageType.SYNC_PING -> {
@@ -1193,11 +1336,18 @@ class MisuSessionOrchestrator(
                     return
                 }
 
+                var shouldSyncPlaying = false
+                var shouldSendPausedSnapshot = false
                 _sessionState.update { current ->
+                    val peerTargetPhase = when (current.phase) {
+                        ProtocolPhase.PLAYING -> ProtocolPhase.PLAYING
+                        ProtocolPhase.PAUSED -> ProtocolPhase.PAUSED
+                        else -> ProtocolPhase.READY
+                    }
                     val updatedPeers = current.connectedPeers.map { peer ->
                         if (peer.deviceId == clientDeviceId) {
                             peer.copy(
-                                phase = ProtocolPhase.READY,
+                                phase = peerTargetPhase,
                                 downloadProgressPercent = 100,
                                 sha256Verified = true,
                                 codecVerified = true,
@@ -1205,14 +1355,48 @@ class MisuSessionOrchestrator(
                             )
                         } else peer
                     }
-                    val allReady = updatedPeers.all { it.phase == ProtocolPhase.READY }
-                    if (allReady && current.currentTrack != null) {
-                        stateMachine.transitionTo(ProtocolPhase.READY)
+                    val allReady = updatedPeers.all {
+                        it.phase == ProtocolPhase.READY ||
+                            it.phase == ProtocolPhase.PLAYING ||
+                            it.phase == ProtocolPhase.PAUSED
+                    }
+                    val nextHostPhase = when {
+                        current.phase == ProtocolPhase.PLAYING -> {
+                            shouldSyncPlaying = true
+                            ProtocolPhase.PLAYING
+                        }
+                        current.phase == ProtocolPhase.PAUSED -> {
+                            shouldSendPausedSnapshot = true
+                            ProtocolPhase.PAUSED
+                        }
+                        allReady && current.currentTrack != null -> {
+                            stateMachine.transitionTo(ProtocolPhase.READY)
+                            ProtocolPhase.READY
+                        }
+                        else -> current.phase
                     }
                     current.copy(
                         connectedPeers = updatedPeers,
-                        phase = if (allReady && current.currentTrack != null) ProtocolPhase.READY else current.phase
+                        phase = nextHostPhase
                     )
+                }
+                if (shouldSyncPlaying) {
+                    val hostPosMs = withContext(Dispatchers.Main) {
+                        exoPlayerProvider()?.currentPosition?.coerceAtLeast(0L) ?: _sessionState.value.playbackPositionMs
+                    }
+                    val leadNanos = 260_000_000L
+                    val startAtHostNanos = SystemMonotonicClock.elapsedRealtimeNanos() + leadNanos
+                    val playPayload = JSONObject().apply {
+                        put("startAtHostTimeNanos", startAtHostNanos)
+                        put("positionMs", hostPosMs + (leadNanos / 1_000_000L))
+                    }.toString()
+                    sendEncryptedControlMessage(
+                        targetPeerId = clientDeviceId,
+                        type = MessageType.PLAY,
+                        plaintextPayload = playPayload
+                    )
+                } else if (shouldSendPausedSnapshot) {
+                    sendStateSnapshotToPeer(clientDeviceId)
                 }
             }
 
@@ -1296,8 +1480,21 @@ class MisuSessionOrchestrator(
                 val sessionId = json.getString("sessionId")
                 val saltHex = json.getString("saltHex")
                 val serverBHex = json.getString("serverBHex")
-                val certSha256 = json.optString("certSha256", "")
-                pendingClientCertPin = certSha256
+                val certSha256 = json.optString("certSha256", "").trim()
+                val observedPin = pendingClientCertPin.orEmpty().trim()
+                if (observedPin.isBlank() || !certSha256.equals(observedPin, ignoreCase = true)) {
+                    MisuLogger.logSecurity(false, "PAKE_CERT_PIN", "Host PAKE certSha256 did not match TLS socket cert")
+                    stateMachine.transitionTo(ProtocolPhase.ERROR)
+                    _sessionState.update {
+                        it.copy(
+                            phase = ProtocolPhase.ERROR,
+                            clientJoinStep = ClientJoinStep.FAILED,
+                            errorMessage = "TLS certificate mismatch during PAKE handshake"
+                        )
+                    }
+                    wifiTransport.stop()
+                    return
+                }
 
                 val srpClient = securityManager.createSrp6Client()
                 activeSrpClient = srpClient
@@ -1339,12 +1536,48 @@ class MisuSessionOrchestrator(
 
             MessageType.PAIR_APPROVAL_WAIT -> {
                 val json = JSONObject(msg.payloadJson)
-                val sas = json.optString("sasCode", "")
+                val serverSas = json.optString("sasCode", "")
                 val sessionId = json.optString("sessionId", state.sessionId)
+                val serverM2Hex = json.optString("serverM2Hex", "")
+                if (pendingClientQrSecretHex.isEmpty()) {
+                    val srpClient = activeSrpClient
+                    if (srpClient == null || !securityManager.verifySrp6ServerEvidence(srpClient, serverM2Hex)) {
+                        MisuLogger.logSecurity(false, "PAKE_M2", "Host SRP-6a M2 verification failed")
+                        stateMachine.transitionTo(ProtocolPhase.ERROR)
+                        _sessionState.update {
+                            it.copy(
+                                phase = ProtocolPhase.ERROR,
+                                clientJoinStep = ClientJoinStep.FAILED,
+                                errorMessage = "Host PIN verification failed (M2 mismatch)"
+                            )
+                        }
+                        wifiTransport.stop()
+                        return
+                    }
+                }
+                val localSas = securityManager.deriveFourDigitSas(
+                    sessionId = sessionId,
+                    clientDeviceId = state.localDeviceId,
+                    clientPublicKeyHex = securityManager.localPublicKeyHex,
+                    hostCertSha256 = pendingClientCertPin.orEmpty()
+                )
+                if (serverSas.isNotBlank() && serverSas != localSas) {
+                    MisuLogger.logSecurity(false, "SAS_CHECK", "Client computed SAS $localSas != server SAS $serverSas")
+                    stateMachine.transitionTo(ProtocolPhase.ERROR)
+                    _sessionState.update {
+                        it.copy(
+                            phase = ProtocolPhase.ERROR,
+                            clientJoinStep = ClientJoinStep.FAILED,
+                            errorMessage = "Security code mismatch between Host and Client"
+                        )
+                    }
+                    wifiTransport.stop()
+                    return
+                }
                 _sessionState.update {
                     it.copy(
                         sessionId = sessionId,
-                        clientSasCode = sas,
+                        clientSasCode = localSas,
                         clientJoinStep = ClientJoinStep.VERIFYING
                     )
                 }
@@ -1360,6 +1593,7 @@ class MisuSessionOrchestrator(
                 securityManager.installClientSessionKey(sessionKeyHex, epoch)
                 pendingClientCertPin = certSha256
                 clientApprovedForReconnect = true
+                wifiTransport.setClientActiveHeartbeatTimeout()
 
                 _sessionState.update {
                     it.copy(
@@ -1398,7 +1632,7 @@ class MisuSessionOrchestrator(
                 val newEpoch = json.getInt("newEpoch")
                 val newKeyHex = json.getString("newSessionKeyHex")
                 securityManager.installClientSessionKey(newKeyHex, newEpoch)
-                stateMachine.rotateEpoch()
+                stateMachine.syncEpoch(newEpoch)
                 _sessionState.update { it.copy(sessionEpoch = newEpoch) }
             }
 
@@ -1484,17 +1718,23 @@ class MisuSessionOrchestrator(
 
                 if (!stateMachine.acceptMessage(msg.seq, msg.epoch, MessageType.PAUSE)) return
                 scheduledPlayJob?.cancel()
+                driftController.reset()
                 val json = JSONObject(decrypted)
                 val positionMs = json.optLong("positionMs", 0L)
                 withContext(Dispatchers.Main) {
-                    exoPlayerProvider()?.pause()
-                    exoPlayerProvider()?.seekTo(positionMs)
+                    exoPlayerProvider()?.let { player ->
+                        player.pause()
+                        player.playbackParameters = PlaybackParameters(1.00f)
+                        player.seekTo(positionMs)
+                    }
                 }
                 _sessionState.update {
                     it.copy(
                         phase = ProtocolPhase.PAUSED,
                         isPlaying = false,
                         playbackPositionMs = positionMs,
+                        playbackSpeed = 1.00f,
+                        syncErrorMs = 0.0,
                         lastSequenceNumber = msg.seq
                     )
                 }
@@ -1537,13 +1777,15 @@ class MisuSessionOrchestrator(
                 val hostPosMs = json.getLong("positionMs")
                 val hostTimeNanos = json.getLong("hostTimeNanos")
                 val hostPlaying = json.optBoolean("isPlaying", false)
+                val hostOutputLatencyMs = json.optInt("hostOutputLatencyMs", 0)
 
                 if (!hostPlaying) return
                 val nowLocalNanos = SystemMonotonicClock.elapsedRealtimeNanos()
                 val nowEstimatedHostNanos = nowLocalNanos + clockSyncEngine.currentOffsetNanos()
                 val elapsedSinceHostBeaconMs = (nowEstimatedHostNanos - hostTimeNanos) / 1_000_000.0
+                val clientOutputLatencyMs = state.hardwareOutputLatencyMs + state.manualLatencyOffsetMs
                 val expectedPosMs = hostPosMs + elapsedSinceHostBeaconMs -
-                    (state.hardwareOutputLatencyMs + state.manualLatencyOffsetMs)
+                    hostOutputLatencyMs + clientOutputLatencyMs
 
                 val actualPosMs = withContext(Dispatchers.Main) {
                     exoPlayerProvider()?.currentPosition?.toDouble() ?: expectedPosMs
@@ -1607,7 +1849,9 @@ class MisuSessionOrchestrator(
      * MediaCodecList check, and ExoPlayer STATE_READY preparation before emitting READY (§6).
      */
     private fun handleClientLoadCommand(json: JSONObject) {
-        scope.launch {
+        clientLoadJob?.cancel()
+        clientLoadJob = scope.launch {
+            driftController.reset()
             val fileId = json.getString("fileId")
             val title = json.getString("title")
             val artist = json.optString("artist", "")
@@ -1625,6 +1869,8 @@ class MisuSessionOrchestrator(
                     clientDownloadPercent = 0,
                     clientDownloadedBytes = 0L,
                     clientTotalBytes = sizeBytes,
+                    playbackSpeed = 1.00f,
+                    syncErrorMs = 0.0,
                     errorMessage = null
                 )
             }
@@ -1734,32 +1980,42 @@ class MisuSessionOrchestrator(
      * the real `Player.STATE_READY` callback before returning true.
      */
     private suspend fun prepareTrackInExoPlayerAndWait(track: TrackMetadata): Boolean {
+        exoPlayerReadyWaiter?.cancel()
         val deferred = CompletableDeferred<Boolean>()
         exoPlayerReadyWaiter = deferred
 
-        withContext(Dispatchers.Main) {
-            val player = exoPlayerProvider()
-            if (player == null) {
-                deferred.complete(false)
-                return@withContext
+        return try {
+            withContext(Dispatchers.Main) {
+                val player = exoPlayerProvider()
+                if (player == null) {
+                    deferred.complete(false)
+                    return@withContext
+                }
+                player.playWhenReady = false
+                player.pause()
+                player.playbackParameters = PlaybackParameters(1.00f)
+                val mediaItem = MediaItem.Builder()
+                    .setMediaId(track.fileId)
+                    .setUri(Uri.fromFile(File(track.localUriOrPath)))
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(track.title)
+                            .setArtist(track.artist)
+                            .build()
+                    )
+                    .build()
+                player.setMediaItem(mediaItem)
+                player.prepare()
+                if (player.playbackState == Player.STATE_READY) {
+                    deferred.complete(true)
+                }
             }
-            val mediaItem = MediaItem.Builder()
-                .setMediaId(track.fileId)
-                .setUri(Uri.fromFile(File(track.localUriOrPath)))
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(track.title)
-                        .setArtist(track.artist)
-                        .build()
-                )
-                .build()
-            player.setMediaItem(mediaItem)
-            player.prepare()
-            if (player.playbackState == Player.STATE_READY) {
-                deferred.complete(true)
+            withTimeoutOrNull(8_000L) { deferred.await() } ?: false
+        } finally {
+            if (exoPlayerReadyWaiter === deferred) {
+                exoPlayerReadyWaiter = null
             }
         }
-        return withTimeoutOrNull(8_000L) { deferred.await() } ?: false
     }
 
     /**
@@ -1789,24 +2045,30 @@ class MisuSessionOrchestrator(
                 delay(sleepMs)
             }
 
-            // High-priority thread spin-wait for the last ~20ms
-            val prevPriority = Thread.currentThread().priority
-            try {
-                Thread.currentThread().priority = Thread.MAX_PRIORITY
-                while (isActive && SystemMonotonicClock.elapsedRealtimeNanos() < targetLocalMonotonicNanos) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        Thread.onSpinWait()
+            if (remainingNanos > 0L) {
+                // High-priority thread spin-wait for the last ~20ms
+                val prevPriority = Thread.currentThread().priority
+                try {
+                    Thread.currentThread().priority = Thread.MAX_PRIORITY
+                    while (isActive && SystemMonotonicClock.elapsedRealtimeNanos() < targetLocalMonotonicNanos) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            Thread.onSpinWait()
+                        }
                     }
+                } finally {
+                    Thread.currentThread().priority = prevPriority
                 }
-            } finally {
-                Thread.currentThread().priority = prevPriority
             }
 
             val actualTriggerNanos = SystemMonotonicClock.elapsedRealtimeNanos()
             val triggerErrorMs = (actualTriggerNanos - targetLocalMonotonicNanos) / 1_000_000.0
 
             withContext(Dispatchers.Main) {
-                exoPlayerProvider()?.play()
+                val player = exoPlayerProvider() ?: return@withContext
+                if (triggerErrorMs > 15.0) {
+                    player.seekTo((positionMs + triggerErrorMs.toLong()).coerceAtLeast(0L))
+                }
+                player.play()
             }
             _sessionState.update {
                 it.copy(
@@ -1814,7 +2076,7 @@ class MisuSessionOrchestrator(
                     syncErrorMs = triggerErrorMs
                 )
             }
-            MisuLogger.logInfo("SCHEDULER", "Triggered play() at delta=${"%.3f".format(triggerErrorMs)}ms")
+            MisuLogger.logInfo("SCHEDULER", "Triggered play() at delta=${"%.3f".format(Locale.US, triggerErrorMs)}ms")
         }
     }
 
@@ -1823,7 +2085,8 @@ class MisuSessionOrchestrator(
      */
     fun startClientClockSyncBurst() {
         if (_sessionState.value.role != SessionRole.CLIENT) return
-        scope.launch(Dispatchers.IO) {
+        clientClockSyncJob?.cancel()
+        clientClockSyncJob = scope.launch(Dispatchers.IO) {
             repeat(15) {
                 if (!isActive || _sessionState.value.role != SessionRole.CLIENT) return@launch
                 val pingSeq = seqCounter.getAndIncrement()
@@ -1951,19 +2214,27 @@ class MisuSessionOrchestrator(
                     }
                 }
 
-                // Prune peers whose heartbeat timed out (> 6 seconds)
-                val activePeers = _sessionState.value.connectedPeers.filter { peer ->
-                    val elapsedMs = (nowNanos - peer.lastHeartbeatNanos) / 1_000_000L
-                    val alive = elapsedMs <= 6_000L
-                    if (!alive) {
-                        MisuLogger.logError("HEARTBEAT", "Peer ${peer.deviceName} timed out (>6s)")
-                        scope.launch { wifiTransport.closePeer(peer.deviceId) }
+                // Prune peers whose heartbeat timed out (> 6 seconds) atomically
+                val timedOutPeerIds = mutableListOf<String>()
+                var activePeersSnapshot: List<ConnectedPeer> = emptyList()
+                _sessionState.update { current ->
+                    val kept = current.connectedPeers.filter { peer ->
+                        val elapsedMs = (nowNanos - peer.lastHeartbeatNanos) / 1_000_000L
+                        val alive = elapsedMs <= 6_000L
+                        if (!alive) {
+                            MisuLogger.logError("HEARTBEAT", "Peer ${peer.deviceName} timed out (>6s)")
+                            timedOutPeerIds.add(peer.deviceId)
+                        }
+                        alive
                     }
-                    alive
+                    activePeersSnapshot = kept
+                    current.copy(connectedPeers = kept)
                 }
-                _sessionState.update { it.copy(connectedPeers = activePeers) }
+                for (deadId in timedOutPeerIds) {
+                    wifiTransport.closePeer(deadId)
+                }
 
-                for (peer in activePeers) {
+                for (peer in activePeersSnapshot) {
                     sendEncryptedControlMessage(
                         targetPeerId = peer.deviceId,
                         type = MessageType.HEARTBEAT,
@@ -1989,6 +2260,7 @@ class MisuSessionOrchestrator(
                         put("positionMs", posMs)
                         put("hostTimeNanos", hostNanos)
                         put("isPlaying", true)
+                        put("hostOutputLatencyMs", state.hardwareOutputLatencyMs + state.manualLatencyOffsetMs)
                     }.toString()
 
                     for (peer in state.connectedPeers) {
@@ -2052,6 +2324,11 @@ class MisuSessionOrchestrator(
         reconnectJob = scope.launch {
             val random = SecureRandom()
             var baseDelayMs = 1_000L
+            val pinnedHash = pendingClientCertPin.orEmpty()
+            if (pinnedHash.isBlank()) {
+                MisuLogger.logSecurity(false, "RECONNECT", "Aborted reconnect: missing pinned Host TLS hash")
+                return@launch
+            }
             for (attempt in 1..5) {
                 if (!isActive || _sessionState.value.role != SessionRole.CLIENT) return@launch
                 val jitterMs = random.nextInt(450).toLong()
@@ -2062,12 +2339,38 @@ class MisuSessionOrchestrator(
                 val res = wifiTransport.connectToHost(
                     hostIp = lastConnectedHostIp,
                     port = lastConnectedHostPort,
-                    expectedCertSha256 = pendingClientCertPin
+                    expectedCertSha256 = pinnedHash
                 )
                 if (res.isSuccess) {
-                    MisuLogger.logInfo("RECONNECT", "Reconnected to Host on attempt $attempt")
-                    startClientClockSyncBurst()
-                    return@launch
+                    val state = _sessionState.value
+                    val epoch = securityManager.getActiveEpoch()
+                    val ts = System.currentTimeMillis()
+                    val nonceHex = ByteArray(16).also { random.nextBytes(it) }.toHex()
+                    val challenge = "${state.sessionId}|${state.localDeviceId}|$epoch|$ts|$nonceHex"
+                    val sigHex = securityManager.signReconnectChallenge(challenge)
+                    val resumePayload = JSONObject().apply {
+                        put("sessionId", state.sessionId)
+                        put("deviceName", state.localDeviceName)
+                        put("publicKeyHex", securityManager.localPublicKeyHex)
+                        put("timestampMs", ts)
+                        put("nonceHex", nonceHex)
+                        put("signatureHex", sigHex)
+                    }.toString()
+                    val resumeMsg = ProtocolMessage(
+                        sessionId = state.sessionId,
+                        epoch = epoch,
+                        seq = seqCounter.getAndIncrement(),
+                        senderId = state.localDeviceId,
+                        type = MessageType.PAIR_RESUME,
+                        payloadJson = resumePayload
+                    )
+                    val sent = wifiTransport.sendToPeer("HOST", resumeMsg)
+                    if (sent.isSuccess) {
+                        wifiTransport.setClientActiveHeartbeatTimeout()
+                        MisuLogger.logInfo("RECONNECT", "Reconnected & resumed session on attempt $attempt")
+                        startClientClockSyncBurst()
+                        return@launch
+                    }
                 }
                 baseDelayMs = (baseDelayMs * 2L).coerceAtMost(12_000L)
             }
@@ -2110,44 +2413,83 @@ class MisuSessionOrchestrator(
      */
     fun endOrLeaveSession() {
         scope.launch {
-            qrCountdownJob?.cancel()
-            heartbeatLoopJob?.cancel()
-            positionBroadcastJob?.cancel()
-            readyTimeoutJob?.cancel()
-            reconnectJob?.cancel()
-            scheduledPlayJob?.cancel()
-            clientApprovedForReconnect = false
+            teardownSessionInternal()
+        }
+    }
 
-            withContext(Dispatchers.Main) {
-                exoPlayerProvider()?.stop()
-                exoPlayerProvider()?.clearMediaItems()
+    private fun cancelActiveSessionJobsAndClearSecrets() {
+        hostStartJob?.cancel()
+        clientJoinJob?.cancel()
+        clientLoadJob?.cancel()
+        clientClockSyncJob?.cancel()
+        qrCountdownJob?.cancel()
+        heartbeatLoopJob?.cancel()
+        positionBroadcastJob?.cancel()
+        readyTimeoutJob?.cancel()
+        reconnectJob?.cancel()
+        scheduledPlayJob?.cancel()
+        exoPlayerReadyWaiter?.cancel()
+        exoPlayerReadyWaiter = null
+
+        clientApprovedForReconnect = false
+        activeSrpClient = null
+        pendingClientPin = ""
+        pendingClientQrSecretHex = ""
+        pendingClientCertPin = null
+        lastConnectedHostIp = ""
+        lastConnectedHostPort = 0
+        pendingPings.clear()
+        pendingClientNames.clear()
+        pendingClientPublicKeys.clear()
+        driftController.reset()
+    }
+
+    private suspend fun teardownSessionInternal() {
+        cancelActiveSessionJobsAndClearSecrets()
+
+        withContext(Dispatchers.Main) {
+            exoPlayerProvider()?.let { player ->
+                player.playbackParameters = PlaybackParameters(1.00f)
+                player.stop()
+                player.clearMediaItems()
             }
+        }
 
+        withContext(Dispatchers.IO + NonCancellable) {
             wifiHelper.stopNsdAdvertising()
             wifiHelper.stopNsdDiscovery()
             wifiTransport.stop()
             securityManager.wipeAllSessionKeys()
             trackRepository.deleteSessionAudioCache()
-            clockSyncEngine.clear()
-            stateMachine.reset()
-            onSessionActiveChanged?.invoke(false)
+        }
+        clockSyncEngine.clear()
+        stateMachine.reset()
+        onSessionActiveChanged?.invoke(false)
 
-            _sessionState.update { state ->
-                SessionState(
-                    localDeviceId = state.localDeviceId,
-                    localDeviceName = state.localDeviceName,
-                    wifiIpAddress = wifiHelper.resolveWifiInterfaceIpv4(),
-                    manualLatencyOffsetMs = state.manualLatencyOffsetMs,
-                    hardwareOutputLatencyMs = state.hardwareOutputLatencyMs,
-                    batteryExemptionGranted = isIgnoringBatteryOptimizations()
-                )
-            }
+        _sessionState.update { state ->
+            SessionState(
+                localDeviceId = state.localDeviceId,
+                localDeviceName = state.localDeviceName,
+                wifiIpAddress = wifiHelper.resolveWifiInterfaceIpv4(),
+                manualLatencyOffsetMs = state.manualLatencyOffsetMs,
+                hardwareOutputLatencyMs = state.hardwareOutputLatencyMs,
+                batteryExemptionGranted = isIgnoringBatteryOptimizations()
+            )
         }
     }
 
-    fun releaseAll() {
-        endOrLeaveSession()
+    fun releaseOnDestroy() {
         playerPositionPollJob?.cancel()
+        cancelActiveSessionJobsAndClearSecrets()
+        securityManager.wipeAllSessionKeys()
+        clockSyncEngine.clear()
+        stateMachine.reset()
+        CoroutineScope(Dispatchers.IO).launch {
+            wifiHelper.stopNsdAdvertising()
+            wifiHelper.stopNsdDiscovery()
+            wifiTransport.stop()
+            trackRepository.deleteSessionAudioCache()
+        }
     }
 }
 
@@ -2169,6 +2511,19 @@ class MisuPlaybackService : MediaSessionService() {
 
     lateinit var orchestrator: MisuSessionOrchestrator
         private set
+
+    inner class LocalBinder : Binder() {
+        fun getService(): MisuPlaybackService = this@MisuPlaybackService
+    }
+
+    private val localBinder = LocalBinder()
+
+    override fun onBind(intent: Intent?): IBinder? {
+        if (intent?.action == ACTION_LOCAL_BIND) {
+            return localBinder
+        }
+        return super.onBind(intent)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -2206,10 +2561,12 @@ class MisuPlaybackService : MediaSessionService() {
         orchestrator.attachPlayerListener(player)
         orchestrator.onSessionActiveChanged = { active ->
             if (active) {
+                runCatching { startService(Intent(this, MisuPlaybackService::class.java)) }
                 acquireSessionLocks()
                 promoteToForegroundSafely()
             } else {
                 releaseSessionLocks()
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             }
         }
         sharedOrchestratorFlow.value = orchestrator
@@ -2219,7 +2576,7 @@ class MisuPlaybackService : MediaSessionService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     @Suppress("DEPRECATION")
@@ -2270,7 +2627,7 @@ class MisuPlaybackService : MediaSessionService() {
     private fun promoteToForegroundSafely() {
         try {
             val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification_music)
                 .setContentTitle(getString(R.string.app_name))
                 .setContentText(getString(R.string.notification_channel_desc))
                 .setOngoing(true)
@@ -2306,8 +2663,9 @@ class MisuPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         releaseSessionLocks()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         if (::orchestrator.isInitialized) {
-            orchestrator.releaseAll()
+            orchestrator.releaseOnDestroy()
         }
         mediaSession?.run {
             player.release()
@@ -2322,6 +2680,7 @@ class MisuPlaybackService : MediaSessionService() {
     }
 
     companion object {
+        const val ACTION_LOCAL_BIND = "com.example.misu.ACTION_LOCAL_BIND"
         const val CHANNEL_ID = "misu_playback"
         const val NOTIFICATION_ID = 4401
 

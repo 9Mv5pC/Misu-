@@ -6,6 +6,9 @@ import com.example.misu.model.QrPairingPayload
 import com.example.misu.util.MisuLogger
 import com.google.crypto.tink.subtle.AesGcmJce
 import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.asn1.x509.Extension
+import org.bouncycastle.asn1.x509.GeneralName
+import org.bouncycastle.asn1.x509.GeneralNames
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.crypto.agreement.srp.SRP6Client
@@ -19,7 +22,9 @@ import org.bouncycastle.crypto.params.SRP6GroupParameters
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.math.BigInteger
+import java.net.InetAddress
 import java.nio.charset.StandardCharsets
+import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -30,7 +35,9 @@ import java.security.Signature
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.Date
+import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.KeyManagerFactory
@@ -110,7 +117,7 @@ class ClosedSessionSecurityManager(
     }
 
     @Synchronized
-    private fun generateEphemeralSelfSignedTlsCertificate() {
+    private fun generateEphemeralSelfSignedTlsCertificate(hostIp: String? = null) {
         ensureBouncyCastleProvider()
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), secureRandom)
@@ -131,6 +138,13 @@ class ClosedSessionSecurityManager(
             subject,
             kp.public
         )
+        if (!hostIp.isNullOrBlank()) {
+            runCatching {
+                InetAddress.getByName(hostIp)
+                val san = GeneralNames(GeneralName(GeneralName.iPAddress, hostIp.trim()))
+                certBuilder.addExtension(Extension.subjectAlternativeName, false, san)
+            }
+        }
         val signer = JcaContentSignerBuilder("SHA256withECDSA").build(kp.private)
         val certHolder = certBuilder.build(signer)
         val cert = JcaX509CertificateConverter().getCertificate(certHolder)
@@ -169,10 +183,11 @@ class ClosedSessionSecurityManager(
 
     /**
      * Builds the Client's SSLContext + X509TrustManager that strictly pins [expectedCertSha256].
-     * If the server's certificate SHA-256 does not match (or if expectedCertSha256 is provided and mismatches),
-     * the TLS handshake immediately throws CertificateException.
+     * Fails closed: if [expectedCertSha256] is null, blank, malformed, or does not match the
+     * server's leaf certificate SHA-256, the TLS handshake immediately throws CertificateException.
      */
     fun createClientPinnedSslPair(expectedCertSha256: String?): Pair<SSLContext, X509TrustManager> {
+        val normalizedExpected = normalizeSha256Hex(expectedCertSha256)
         val trustManager = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 throw CertificateException("Client certificates not supported")
@@ -183,16 +198,18 @@ class ClosedSessionSecurityManager(
                     MisuLogger.logSecurity(false, "TLS_PIN", "Empty server certificate chain")
                     throw CertificateException("Empty server certificate chain")
                 }
+                if (normalizedExpected == null) {
+                    MisuLogger.logSecurity(false, "TLS_PIN", "Rejected server certificate: missing or invalid TLS pin")
+                    throw CertificateException("TLS certificate pin is required")
+                }
                 val serverCert = chain[0]
                 serverCert.checkValidity()
                 val actualSha256 = sha256Hex(serverCert.encoded)
-                if (!expectedCertSha256.isNullOrBlank() &&
-                    !constantTimeEquals(expectedCertSha256.lowercase(), actualSha256.lowercase())
-                ) {
+                if (!constantTimeEquals(normalizedExpected, actualSha256)) {
                     MisuLogger.logSecurity(
                         false,
                         "TLS_PIN",
-                        "Certificate SHA-256 pin mismatch! Expected $expectedCertSha256, got $actualSha256"
+                        "Certificate SHA-256 pin mismatch! Expected $normalizedExpected, got $actualSha256"
                     )
                     throw CertificateException("Certificate pin mismatch")
                 }
@@ -209,10 +226,51 @@ class ClosedSessionSecurityManager(
     }
 
     /**
+     * Builds an explicit Trust-On-First-Use SSLContext + X509TrustManager used ONLY for the
+     * initial Manual-PIN SRP-6a PAKE bootstrap connection before the client knows the Host's
+     * certificate hash. Callers MUST immediately verify the observed leaf certificate hash
+     * against the PAKE handshake + SRP-6a M2 + locally-derived 4-digit SAS, and pin that hash
+     * via [createClientPinnedSslPair] for file downloads and reconnects.
+     */
+    fun createClientPakeBootstrapSslPair(): Pair<SSLContext, X509TrustManager> {
+        val trustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                throw CertificateException("Client certificates not supported")
+            }
+
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                if (chain.isNullOrEmpty()) {
+                    MisuLogger.logSecurity(false, "TLS_PAKE_BOOTSTRAP", "Empty server certificate chain")
+                    throw CertificateException("Empty server certificate chain")
+                }
+                val serverCert = chain[0]
+                serverCert.checkValidity()
+                val actualSha256 = sha256Hex(serverCert.encoded)
+                MisuLogger.logSecurity(
+                    true,
+                    "TLS_PAKE_BOOTSTRAP",
+                    "Observed Host TLS certificate for PAKE bootstrap SHA-256=${actualSha256.take(16)}..."
+                )
+            }
+
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+
+        val sslContext = runCatching { SSLContext.getInstance("TLSv1.3") }
+            .getOrElse { SSLContext.getInstance("TLS") }
+        sslContext.init(null, arrayOf<TrustManager>(trustManager), secureRandom)
+        return sslContext to trustManager
+    }
+
+    /**
      * Verifies a peer's TLS certificate SHA-256 directly (used by unit tests and QR handshake).
      */
     fun verifyPinnedCertificateHash(expectedCertSha256: String, actualCertSha256: String): Result<Unit> {
-        return if (constantTimeEquals(expectedCertSha256.lowercase(), actualCertSha256.lowercase())) {
+        val normalizedExpected = normalizeSha256Hex(expectedCertSha256)
+            ?: return Result.failure(SecurityException("Missing or invalid expected TLS certificate pin"))
+        val normalizedActual = normalizeSha256Hex(actualCertSha256)
+            ?: return Result.failure(SecurityException("Missing or invalid actual TLS certificate hash"))
+        return if (constantTimeEquals(normalizedExpected, normalizedActual)) {
             MisuLogger.logSecurity(true, "CERT_PIN", "Certificate fingerprint matched")
             Result.success(Unit)
         } else {
@@ -261,13 +319,15 @@ class ClosedSessionSecurityManager(
         sessionId: String,
         qrTtlMs: Long = 3 * 60 * 1000L
     ): Pair<QrPairingPayload, String> {
-        generateEphemeralSelfSignedTlsCertificate()
+        generateEphemeralSelfSignedTlsCertificate(hostIp = hostWifiIp)
         secureRandom.nextBytes(sessionSecret128)
         secureRandom.nextBytes(hkdfSalt)
         secureRandom.nextBytes(srpSalt)
         currentEpoch = 1
         failedPinAttempts = 0
         isPinVoided = false
+        allowlistedPublicKeys.clear()
+        bannedDeviceIds.clear()
         peerSequenceCounters.clear()
         pendingQrChallenges.clear()
         activeSrpServers.clear()
@@ -281,6 +341,56 @@ class ClosedSessionSecurityManager(
         )
         lastKeyRotationMs = clockEpochMsProvider()
 
+        return issueFreshQrAndPakeCredentialsLocked(
+            hostWifiIp = hostWifiIp,
+            port = port,
+            sessionId = sessionId,
+            qrTtlMs = qrTtlMs,
+            logTag = "SESSION_INIT",
+            logDetail = "Created closed session $sessionId (QR TTL=180s, SRP-6a 2048-bit active)"
+        )
+    }
+
+    /**
+     * Rotates the single-use QR secret and 6-digit SRP-6a PIN without regenerating the running
+     * TLS server certificate or disrupting AEAD keys of already-connected clients.
+     */
+    @Synchronized
+    fun refreshQrAndPinOnly(
+        hostWifiIp: String,
+        port: Int,
+        sessionId: String,
+        qrTtlMs: Long = 3 * 60 * 1000L
+    ): Pair<QrPairingPayload, String> {
+        if (tlsKeyPair == null || tlsCertificate == null) {
+            generateEphemeralSelfSignedTlsCertificate(hostIp = hostWifiIp)
+        }
+        secureRandom.nextBytes(sessionSecret128)
+        secureRandom.nextBytes(srpSalt)
+        failedPinAttempts = 0
+        isPinVoided = false
+        pendingQrChallenges.clear()
+        activeSrpServers.clear()
+        activeSrpServerPublicB.clear()
+
+        return issueFreshQrAndPakeCredentialsLocked(
+            hostWifiIp = hostWifiIp,
+            port = port,
+            sessionId = sessionId,
+            qrTtlMs = qrTtlMs,
+            logTag = "QR_PIN_REFRESH",
+            logDetail = "Refreshed QR & SRP-6a PIN for session $sessionId without breaking active peers"
+        )
+    }
+
+    private fun issueFreshQrAndPakeCredentialsLocked(
+        hostWifiIp: String,
+        port: Int,
+        sessionId: String,
+        qrTtlMs: Long,
+        logTag: String,
+        logDetail: String
+    ): Pair<QrPairingPayload, String> {
         val pinNumber = secureRandom.nextInt(900_000) + 100_000
         activePakePin = pinNumber.toString()
 
@@ -303,7 +413,7 @@ class ClosedSessionSecurityManager(
             consumed = false
         )
         activeQrPayload = qr
-        MisuLogger.logSecurity(true, "SESSION_INIT", "Created closed session $sessionId (QR TTL=180s, SRP-6a 2048-bit active)")
+        MisuLogger.logSecurity(true, logTag, logDetail)
         return qr to activePakePin
     }
 
@@ -360,7 +470,7 @@ class ClosedSessionSecurityManager(
         pinnedCertSha256: String
     ): String {
         val secretBytes = qrSecretHex.hexToBytes()
-        val data = "$challengeNonceHex|$clientDeviceId|$clientPublicKeyHex|${pinnedCertSha256.lowercase()}"
+        val data = "$challengeNonceHex|$clientDeviceId|$clientPublicKeyHex|${pinnedCertSha256.lowercase(Locale.ROOT)}"
             .toByteArray(StandardCharsets.UTF_8)
         return hmacSha256Hex(secretBytes, data)
     }
@@ -386,7 +496,11 @@ class ClosedSessionSecurityManager(
             MisuLogger.logSecurity(false, "QR_VERIFY", "Rejected expired QR")
             return Result.failure(SecurityException("QR code expired"))
         }
-        if (!constantTimeEquals(qr.certSha256.lowercase(), clientPinnedCertSha256.lowercase())) {
+        if (!constantTimeEquals(
+                qr.certSha256.lowercase(Locale.ROOT),
+                clientPinnedCertSha256.lowercase(Locale.ROOT)
+            )
+        ) {
             MisuLogger.logSecurity(false, "QR_VERIFY", "TLS certificate pin mismatch")
             return Result.failure(SecurityException("TLS certificate pin mismatch"))
         }
@@ -504,6 +618,20 @@ class ClosedSessionSecurityManager(
         }
     }
 
+    /**
+     * Step 5 (Client): verifies the Host's SRP-6a server evidence message M2 to confirm
+     * mutual knowledge of the 6-digit PIN without exposing it over the wire.
+     */
+    fun verifySrp6ServerEvidence(srpClient: SRP6Client, serverM2Hex: String): Boolean {
+        if (serverM2Hex.isBlank()) return false
+        return try {
+            val m2 = BigInteger(serverM2Hex.trim(), 16)
+            srpClient.verifyServerEvidenceMessage(m2)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun recordFailedPinAttempt(clientDeviceId: String): Result<String> {
         failedPinAttempts += 1
         if (failedPinAttempts >= 3) {
@@ -528,11 +656,11 @@ class ClosedSessionSecurityManager(
         clientPublicKeyHex: String,
         hostCertSha256: String = tlsCertSha256
     ): String {
-        val input = "$sessionId|$clientDeviceId|${clientPublicKeyHex.lowercase()}|${hostCertSha256.lowercase()}"
+        val input = "$sessionId|$clientDeviceId|${clientPublicKeyHex.lowercase(Locale.ROOT)}|${hostCertSha256.lowercase(Locale.ROOT)}"
             .toByteArray(StandardCharsets.UTF_8)
         val digest = sha256Bytes(input)
         val code = (((digest[0].toInt() and 0xFF) shl 8) or (digest[1].toInt() and 0xFF)) % 10_000
-        return String.format("%04d", code)
+        return String.format(Locale.US, "%04d", code)
     }
 
     @Synchronized
@@ -544,10 +672,16 @@ class ClosedSessionSecurityManager(
     }
 
     @Synchronized
+    fun isDeviceBanned(deviceId: String): Boolean = deviceId in bannedDeviceIds
+
+    @Synchronized
     fun isDeviceAllowlisted(deviceId: String, publicKeyHex: String? = null): Boolean {
         if (deviceId in bannedDeviceIds) return false
         val savedKey = allowlistedPublicKeys[deviceId] ?: return false
-        return publicKeyHex == null || constantTimeEquals(savedKey.lowercase(), publicKeyHex.lowercase())
+        return publicKeyHex == null || constantTimeEquals(
+            savedKey.lowercase(Locale.ROOT),
+            publicKeyHex.lowercase(Locale.ROOT)
+        )
     }
 
     /**
@@ -558,6 +692,29 @@ class ClosedSessionSecurityManager(
         signature.initSign(deviceIdentityKeyPair.private)
         signature.update(challengeText.toByteArray(StandardCharsets.UTF_8))
         return signature.sign().toHex()
+    }
+
+    /**
+     * Verifies a peer's ECDSA P-256 reconnect resume signature against its allowlisted public key.
+     */
+    @Synchronized
+    fun verifyAllowlistedPeerSignature(
+        deviceId: String,
+        challengeText: String,
+        signatureHex: String
+    ): Boolean {
+        if (deviceId in bannedDeviceIds) return false
+        val pubHex = allowlistedPublicKeys[deviceId]?.takeIf { it.isNotBlank() } ?: return false
+        return try {
+            val pubKey = KeyFactory.getInstance("EC")
+                .generatePublic(X509EncodedKeySpec(pubHex.hexToBytes()))
+            val sig = Signature.getInstance("SHA256withECDSA")
+            sig.initVerify(pubKey)
+            sig.update(challengeText.toByteArray(StandardCharsets.UTF_8))
+            sig.verify(signatureHex.hexToBytes())
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**
@@ -787,6 +944,12 @@ class ClosedSessionSecurityManager(
     private fun sha256Hex(data: ByteArray): String =
         sha256Bytes(data).toHex()
 
+    private fun normalizeSha256Hex(raw: String?): String? {
+        val cleaned = raw?.trim()?.replace(":", "")?.lowercase(Locale.ROOT) ?: return null
+        if (cleaned.length != 64) return null
+        return if (cleaned.all { it in '0'..'9' || it in 'a'..'f' }) cleaned else null
+    }
+
     private fun constantTimeEquals(a: String, b: String): Boolean {
         return MessageDigest.isEqual(
             a.toByteArray(StandardCharsets.UTF_8),
@@ -795,10 +958,12 @@ class ClosedSessionSecurityManager(
     }
 }
 
-fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+fun ByteArray.toHex(): String = joinToString("") { "%02x".format(Locale.ROOT, it) }
 
 fun String.hexToBytes(): ByteArray {
-    val clean = if (length % 2 == 0) this else "0$this"
+    val trimmed = trim()
+    if (trimmed.isEmpty()) return ByteArray(0)
+    val clean = if (trimmed.length % 2 == 0) trimmed else "0$trimmed"
     return ByteArray(clean.length / 2) { i ->
         clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
     }

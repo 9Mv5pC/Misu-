@@ -59,7 +59,12 @@ class ClockSyncEngine(
 
     @Synchronized
     fun recordSample(sample: PingSample): PingSample {
-        if (sample.rttNanos >= 0L) {
+        val isValidSample = sample.t0ClientSendNanos >= 0L &&
+            sample.t1HostReceiveNanos >= 0L &&
+            sample.t2HostSendNanos >= sample.t1HostReceiveNanos &&
+            sample.t3ClientReceiveNanos >= sample.t0ClientSendNanos &&
+            sample.rttNanos >= 0L
+        if (isValidSample) {
             if (samples.size >= maxWindowSize) {
                 samples.removeFirst()
             }
@@ -94,6 +99,7 @@ class ClockSyncEngine(
      * Converts a scheduled Host monotonic timestamp to local Client monotonic time:
      * localTargetNanos = startAtHostTime - offset - (hardwareLatency + manualLatency)
      */
+    @Synchronized
     fun hostTimeToLocalTargetNanos(
         startAtHostTimeNanos: Long,
         hardwareOutputLatencyMs: Int = 0,
@@ -103,6 +109,7 @@ class ClockSyncEngine(
         return startAtHostTimeNanos - currentOffsetNanos() - totalLatencyNanos
     }
 
+    @Synchronized
     fun needsPeriodicResync(nowNanos: Long = clock.elapsedRealtimeNanos()): Boolean {
         if (samples.isEmpty()) return true
         return (nowNanos - lastSyncTimestampNanos) >= 30_000_000_000L
@@ -122,6 +129,10 @@ class DriftController(
 ) {
     var isCurrentlyAdjustingSpeed: Boolean = false
         private set
+
+    fun reset() {
+        isCurrentlyAdjustingSpeed = false
+    }
 
     fun evaluateDrift(
         expectedHostPositionMs: Double,
@@ -249,6 +260,15 @@ class MisuProtocolStateMachine(initialPhase: ProtocolPhase = ProtocolPhase.IDLE)
     fun rotateEpoch(): Int {
         currentEpoch += 1
         lastProcessedSequence = 0L
+        return currentEpoch
+    }
+
+    @Synchronized
+    fun syncEpoch(newEpoch: Int): Int {
+        if (newEpoch > currentEpoch) {
+            currentEpoch = newEpoch
+            lastProcessedSequence = 0L
+        }
         return currentEpoch
     }
 

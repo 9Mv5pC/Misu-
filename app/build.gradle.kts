@@ -14,7 +14,7 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.misuplayer.qxkrvn"
-    minSdk = 26
+    minSdk = 28
     targetSdk = 36
     versionCode = 10509
     versionName = "1.05.9"
@@ -67,6 +67,11 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  bundle {
+    language {
+      enableSplit = false
+    }
   }
 }
 

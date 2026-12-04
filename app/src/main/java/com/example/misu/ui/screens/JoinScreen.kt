@@ -86,9 +86,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.misu.model.ClientJoinStep
-import com.example.misu.model.ProtocolPhase
 import com.example.misu.model.QrPairingPayload
-import com.example.misu.model.SessionRole
 import com.example.misu.model.SessionState
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -98,6 +96,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.EnumMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 private tailrec fun Context.findJoinHostActivity(): Activity? = when (this) {
     is Activity -> this
@@ -122,7 +121,6 @@ fun JoinScreen(
     onQrScanned: (QrPairingPayload) -> Unit,
     onManualPinJoin: (hostIp: String, port: Int, pin: String) -> Unit,
     onCancelJoin: () -> Unit,
-    onNavigateToPlayer: () -> Unit,
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -166,21 +164,11 @@ fun JoinScreen(
 
     // Auto-fill IP and port when an NSD host is discovered on the Wi-Fi LAN
     LaunchedEffect(sessionState.discoveredHosts) {
-        val firstHost = sessionState.discoveredHosts.firstOrNull()
-        if (firstHost != null && hostIpInput.isBlank()) {
-            hostIpInput = firstHost.hostIp
-            hostPortInput = firstHost.port.toString()
-        }
-    }
-
-    // Automatically navigate to Player screen once file download, SHA-256, codec & ExoPlayer reach READY or PLAYING
-    LaunchedEffect(sessionState.clientJoinStep, sessionState.phase, sessionState.role) {
-        if (sessionState.role == SessionRole.CLIENT &&
-            (sessionState.clientJoinStep == ClientJoinStep.READY ||
-                sessionState.phase == ProtocolPhase.READY ||
-                sessionState.phase == ProtocolPhase.PLAYING)
-        ) {
-            onNavigateToPlayer()
+        val preferredHost = sessionState.discoveredHosts.firstOrNull { it.reachable }
+            ?: sessionState.discoveredHosts.firstOrNull()
+        if (preferredHost != null && hostIpInput.isBlank()) {
+            hostIpInput = preferredHost.hostIp
+            hostPortInput = preferredHost.port.toString()
         }
     }
 
@@ -364,6 +352,7 @@ fun JoinScreen(
                                     .clip(MaterialTheme.shapes.medium)
                             ) {
                                 RealCameraXZxingQrScanner(
+                                    resetScanToken = sessionState.clientJoinStep,
                                     onQrPayloadDecoded = onQrScanned,
                                     modifier = Modifier.fillMaxSize()
                                 )
@@ -668,16 +657,24 @@ private fun JoinProgressStepRow(
  */
 @Composable
 private fun RealCameraXZxingQrScanner(
+    resetScanToken: ClientJoinStep,
     onQrPayloadDecoded: (QrPairingPayload) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var hasEmittedResult by remember { mutableStateOf(false) }
+    val hasEmittedResult = remember { AtomicBoolean(false) }
+
+    LaunchedEffect(resetScanToken) {
+        if (resetScanToken == ClientJoinStep.IDLE || resetScanToken == ClientJoinStep.FAILED) {
+            hasEmittedResult.set(false)
+        }
+    }
 
     val previewView = remember { PreviewView(context) }
 
     DisposableEffect(lifecycleOwner) {
+        var isDisposed = false
         val cameraExecutor = Executors.newSingleThreadExecutor()
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
 
@@ -689,8 +686,10 @@ private fun RealCameraXZxingQrScanner(
         }
 
         val runnable = Runnable {
+            if (isDisposed) return@Runnable
             runCatching {
                 val cameraProvider = cameraProviderFuture.get()
+                if (isDisposed) return@Runnable
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
@@ -711,21 +710,26 @@ private fun RealCameraXZxingQrScanner(
 
                 imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy: ImageProxy ->
                     try {
-                        if (!hasEmittedResult && imageProxy.planes.isNotEmpty()) {
+                        if (!isDisposed && !hasEmittedResult.get() && imageProxy.planes.isNotEmpty()) {
                             val plane = imageProxy.planes[0]
                             val buffer = plane.buffer
                             val width = imageProxy.width
                             val height = imageProxy.height
                             val rowStride = plane.rowStride
-                            // Copy the Y plane honoring row stride (padding bytes garble the image otherwise)
+                            // Copy the Y plane honoring row stride & buffer bounds
                             val data = ByteArray(width * height)
                             buffer.rewind()
-                            if (rowStride == width) {
+                            if (rowStride == width && buffer.remaining() >= width * height) {
                                 buffer.get(data, 0, width * height)
                             } else {
                                 for (row in 0 until height) {
-                                    buffer.position(row * rowStride)
-                                    buffer.get(data, row * width, width)
+                                    val rowStart = row * rowStride
+                                    if (rowStart >= buffer.limit()) break
+                                    buffer.position(rowStart)
+                                    val toRead = minOf(width, buffer.remaining())
+                                    if (toRead > 0) {
+                                        buffer.get(data, row * width, toRead)
+                                    }
                                 }
                             }
                             val source = PlanarYUVLuminanceSource(
@@ -745,9 +749,12 @@ private fun RealCameraXZxingQrScanner(
                             if (result != null && !result.text.isNullOrBlank()) {
                                 val parsed = QrPairingPayload.fromScannedString(result.text)
                                 if (parsed.isSuccess) {
-                                    hasEmittedResult = true
-                                    ContextCompat.getMainExecutor(context).execute {
-                                        onQrPayloadDecoded(parsed.getOrThrow())
+                                    if (hasEmittedResult.compareAndSet(false, true)) {
+                                        ContextCompat.getMainExecutor(context).execute {
+                                            if (!isDisposed) {
+                                                onQrPayloadDecoded(parsed.getOrThrow())
+                                            }
+                                        }
                                     }
                                 } else {
                                     MisuLogger.logError("QR_SCAN", "QR decoded but payload rejected: ${parsed.exceptionOrNull()?.message}")
@@ -774,8 +781,11 @@ private fun RealCameraXZxingQrScanner(
         cameraProviderFuture.addListener(runnable, ContextCompat.getMainExecutor(context))
 
         onDispose {
-            runCatching {
-                cameraProviderFuture.get().unbindAll()
+            isDisposed = true
+            if (cameraProviderFuture.isDone) {
+                runCatching {
+                    cameraProviderFuture.get().unbindAll()
+                }
             }
             cameraExecutor.shutdown()
         }

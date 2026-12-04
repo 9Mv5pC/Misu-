@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.content.res.Resources
@@ -25,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -92,7 +94,7 @@ fun MisuPlayerApp(
     }
 
     val localizedContext = remember(baseContext, settingsState.language) {
-        val locale = Locale(settingsState.language.code)
+        val locale = Locale.forLanguageTag(settingsState.language.code)
         Locale.setDefault(locale)
         val config = Configuration(baseContext.resources.configuration)
         config.setLocale(locale)
@@ -107,7 +109,9 @@ fun MisuPlayerApp(
         } else {
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        onDispose {}
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     val safAudioPickerLauncher = rememberLauncherForActivityResult(
@@ -126,10 +130,17 @@ fun MisuPlayerApp(
 
     LaunchedEffect(Unit) {
         val permsToRequest = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
                 add(Manifest.permission.NEARBY_WIFI_DEVICES)
             }
+        }.filter { perm ->
+            ContextCompat.checkSelfPermission(baseContext, perm) != PackageManager.PERMISSION_GRANTED
         }
         if (permsToRequest.isNotEmpty()) {
             networkAndNotificationPermsLauncher.launch(permsToRequest.toTypedArray())
@@ -157,10 +168,14 @@ fun MisuPlayerApp(
                 val currentRoute = navController.currentDestination?.route
                 if (sessionState.role == SessionRole.CLIENT &&
                     (sessionState.phase == ProtocolPhase.PLAYING ||
+                        sessionState.phase == ProtocolPhase.READY ||
                         sessionState.clientJoinStep == ClientJoinStep.READY) &&
                     currentRoute == MisuRoutes.JOIN
                 ) {
-                    navController.navigate(MisuRoutes.PLAYER)
+                    navController.navigate(MisuRoutes.PLAYER) {
+                        popUpTo(MisuRoutes.HOME)
+                        launchSingleTop = true
+                    }
                 }
             }
 
@@ -226,9 +241,6 @@ fun MisuPlayerApp(
                         onManualPinJoin = misuViewModel::joinSessionWithManualPin,
                         onCancelJoin = {
                             misuViewModel.endOrLeaveSession()
-                        },
-                        onNavigateToPlayer = {
-                            navController.navigate(MisuRoutes.PLAYER)
                         },
                         onNavigateBack = {
                             misuViewModel.stopClientNsdDiscovery()

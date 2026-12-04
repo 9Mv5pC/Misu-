@@ -1,30 +1,41 @@
 package com.example.misu.network
 
+import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import com.example.misu.coresecurity.ClosedSessionSecurityManager
+import com.example.misu.coresecurity.toHex
 import com.example.misu.data.AudioTrackRepository
 import com.example.misu.model.DiscoveredHost
+import com.example.misu.model.MessageType
 import com.example.misu.model.ProtocolMessage
 import com.example.misu.model.TransportKind
 import com.example.misu.util.MisuLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -37,12 +48,20 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.net.URLDecoder
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import kotlin.math.abs
 
 /**
  * Unified Transport contract (§2, §5):
@@ -69,9 +88,15 @@ class BtControlTransport(private val context: Context) : Transport {
 
     val isBluetoothAvailable: Boolean
         get() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return false
+            }
             val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             val adapter: BluetoothAdapter? = bm?.adapter
-            return adapter != null && adapter.isEnabled
+            return runCatching { adapter != null && adapter.isEnabled }.getOrDefault(false)
         }
 
     override suspend fun sendToPeer(peerId: String, message: ProtocolMessage): Result<Unit> {
@@ -109,6 +134,7 @@ class WifiTransport(
     private var sslServerSocket: SSLServerSocket? = null
     private var serverAcceptJob: Job? = null
     private val halfOpenConnections = AtomicInteger(0)
+    private val activeAcceptedSockets = ConcurrentHashMap.newKeySet<SSLSocket>()
 
     // Host side: peerDeviceId -> connected SSLSocket output stream lock
     private val hostPeerSockets = ConcurrentHashMap<String, SSLSocket>()
@@ -118,6 +144,14 @@ class WifiTransport(
     private var clientSocket: SSLSocket? = null
     private var clientOutput: DataOutputStream? = null
     private var clientReadJob: Job? = null
+    private var clientManualCloseFlag: AtomicBoolean? = null
+
+    private val sharedBaseOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     var boundWifiIp: String = ""
         private set
@@ -162,13 +196,14 @@ class WifiTransport(
                         continue
                     }
 
-                    // §7.6: Rate-limit handshakes (5/min/IP)
-                    if (!securityManager.checkHandshakeRateLimit(remoteIp, maxPerMinute = 5)) {
+                    // §7.6: Cap TLS connection rate per IP to prevent handshake flood DoS
+                    if (!securityManager.checkHandshakeRateLimit(remoteIp, maxPerMinute = 20)) {
                         halfOpenConnections.decrementAndGet()
                         runCatching { rawSocket.close() }
                         continue
                     }
 
+                    activeAcceptedSockets.add(rawSocket)
                     launch(Dispatchers.IO) {
                         handleIncomingHostSocket(rawSocket, remoteIp)
                     }
@@ -178,8 +213,21 @@ class WifiTransport(
         }
     }
 
+    fun promotePeerToActiveHeartbeatTimeout(peerId: String) {
+        runCatching {
+            hostPeerSockets[peerId]?.soTimeout = ACTIVE_HEARTBEAT_SO_TIMEOUT_MS
+        }
+    }
+
+    fun setClientActiveHeartbeatTimeout() {
+        runCatching {
+            clientSocket?.soTimeout = ACTIVE_HEARTBEAT_SO_TIMEOUT_MS
+        }
+    }
+
     private suspend fun handleIncomingHostSocket(socket: SSLSocket, remoteIp: String) {
         var registeredDeviceId: String? = null
+        var registeredOut: DataOutputStream? = null
         var decrementedHalfOpen = false
         try {
             // §7.6: 3-second handshake timeout
@@ -187,7 +235,6 @@ class WifiTransport(
             socket.startHandshake()
 
             val input = socket.inputStream
-            input.mark(16)
             val firstByte = input.read()
             if (firstByte == -1) {
                 socket.close()
@@ -219,14 +266,61 @@ class WifiTransport(
                 halfOpenConnections.decrementAndGet()
                 decrementedHalfOpen = true
 
-                // Switch socket timeout to 6.5s for heartbeat supervision (§5: heartbeat 2s, timeout 6s)
-                socket.soTimeout = 6_500
-                registeredDeviceId = firstMsg.senderId
-                hostPeerSockets[registeredDeviceId] = socket
-                hostPeerOutputs[registeredDeviceId] = out
+                val senderId = firstMsg.senderId.trim()
+                if (senderId.isEmpty() || securityManager.isDeviceBanned(senderId)) {
+                    MisuLogger.logSecurity(false, "SOCKET_AUTH", "Rejected blank or banned sender '$senderId'")
+                    socket.close()
+                    return
+                }
+
+                when (firstMsg.type) {
+                    MessageType.HELLO,
+                    MessageType.PAIR_PAKE_INIT -> {
+                        // §7.6: Strict 5/min/IP rate limit on new pairing attempts
+                        if (!securityManager.checkHandshakeRateLimit("${remoteIp}_pair", maxPerMinute = 5)) {
+                            socket.close()
+                            return
+                        }
+                        if (hostPeerSockets.containsKey(senderId)) {
+                            MisuLogger.logSecurity(false, "SOCKET_AUTH", "Rejected duplicate pairing socket for active device $senderId")
+                            socket.close()
+                            return
+                        }
+                        // Allow up to 60s for Host user to compare 4-digit SAS and tap Approve
+                        socket.soTimeout = PAIRING_SO_TIMEOUT_MS
+                    }
+
+                    MessageType.PAIR_RESUME -> {
+                        if (!authenticateResumeMessage(senderId, firstMsg)) {
+                            MisuLogger.logSecurity(false, "RESUME_AUTH", "Rejected unauthenticated PAIR_RESUME from $senderId")
+                            socket.close()
+                            return
+                        }
+                        hostPeerSockets.remove(senderId)?.let { oldSocket ->
+                            runCatching { oldSocket.close() }
+                        }
+                        hostPeerOutputs.remove(senderId)
+                        socket.soTimeout = ACTIVE_HEARTBEAT_SO_TIMEOUT_MS
+                    }
+
+                    else -> {
+                        MisuLogger.logSecurity(
+                            false,
+                            "SOCKET_AUTH",
+                            "Rejected unexpected initial frame ${firstMsg.type.name} from $senderId"
+                        )
+                        socket.close()
+                        return
+                    }
+                }
+
+                registeredDeviceId = senderId
+                registeredOut = out
+                hostPeerSockets[senderId] = socket
+                hostPeerOutputs[senderId] = out
 
                 MisuLogger.logNetwork("RECV", firstMsg.type.name, firstMsg.seq, firstMsg.epoch, firstLen)
-                _incoming.emit(registeredDeviceId to firstMsg)
+                _incoming.emit(senderId to firstMsg)
 
                 while (scope.isActive && !socket.isClosed) {
                     val frameTag = dis.read()
@@ -237,25 +331,51 @@ class WifiTransport(
                     dis.readFully(buf)
                     val msg = ProtocolMessage.fromJsonString(String(buf, Charsets.UTF_8))
                     MisuLogger.logNetwork("RECV", msg.type.name, msg.seq, msg.epoch, len)
-                    _incoming.emit(registeredDeviceId to msg)
+                    _incoming.emit(senderId to msg)
                 }
             } else {
                 // Unknown protocol byte — silent drop
                 socket.close()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             MisuLogger.logInfo("SOCKET", "Peer socket ($remoteIp / $registeredDeviceId) closed: ${e.message}")
         } finally {
+            activeAcceptedSockets.remove(socket)
             if (!decrementedHalfOpen) {
                 halfOpenConnections.decrementAndGet()
             }
             if (registeredDeviceId != null) {
-                hostPeerSockets.remove(registeredDeviceId)
-                hostPeerOutputs.remove(registeredDeviceId)
-                _peerDisconnected.tryEmit(registeredDeviceId)
+                val removed = hostPeerSockets.remove(registeredDeviceId, socket)
+                if (registeredOut != null) {
+                    hostPeerOutputs.remove(registeredDeviceId, registeredOut)
+                }
+                if (removed) {
+                    _peerDisconnected.tryEmit(registeredDeviceId)
+                }
             }
             runCatching { socket.close() }
         }
+    }
+
+    private fun authenticateResumeMessage(senderId: String, msg: ProtocolMessage): Boolean {
+        if (!securityManager.isDeviceAllowlisted(senderId)) return false
+        return runCatching {
+            val json = JSONObject(msg.payloadJson)
+            val sessionId = json.optString("sessionId", "")
+            val timestampMs = json.optLong("timestampMs", 0L)
+            val nonceHex = json.optString("nonceHex", "")
+            val signatureHex = json.optString("signatureHex", "")
+            if (sessionId.isBlank() || nonceHex.isBlank() || signatureHex.isBlank()) return false
+            if (abs(System.currentTimeMillis() - timestampMs) > 60_000L) return false
+            val challengeText = "$sessionId|$senderId|${msg.epoch}|$timestampMs|$nonceHex"
+            securityManager.verifyAllowlistedPeerSignature(
+                deviceId = senderId,
+                challengeText = challengeText,
+                signatureHex = signatureHex
+            )
+        }.getOrDefault(false)
     }
 
     /**
@@ -277,7 +397,11 @@ class WifiTransport(
                 .split("&")
                 .mapNotNull { kv ->
                     val idx = kv.indexOf('=')
-                    if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
+                    if (idx > 0) {
+                        val k = runCatching { URLDecoder.decode(kv.substring(0, idx), "UTF-8") }.getOrDefault(kv.substring(0, idx))
+                        val v = runCatching { URLDecoder.decode(kv.substring(idx + 1), "UTF-8") }.getOrDefault(kv.substring(idx + 1))
+                        k to v
+                    } else null
                 }
                 .toMap()
 
@@ -340,16 +464,36 @@ class WifiTransport(
     }
 
     /**
-     * Connects a Client to the Host's TLS 1.3 control socket, pinning [expectedCertSha256] when provided.
+     * Connects a Client to the Host's TLS 1.3 control socket with strict certificate SHA-256 pinning.
      */
     suspend fun connectToHost(
         hostIp: String,
         port: Int,
-        expectedCertSha256: String?
+        expectedCertSha256: String
+    ): Result<String> {
+        val (sslContext, _) = securityManager.createClientPinnedSslPair(expectedCertSha256)
+        return connectSocketInternal(hostIp = hostIp, port = port, sslContext = sslContext)
+    }
+
+    /**
+     * Connects a Client to the Host's TLS 1.3 control socket for initial Manual-PIN PAKE bootstrap.
+     * Caller MUST immediately verify the returned leaf certificate hash via PAKE + SAS before trusting.
+     */
+    suspend fun connectToHostForPakeBootstrap(
+        hostIp: String,
+        port: Int
+    ): Result<String> {
+        val (sslContext, _) = securityManager.createClientPakeBootstrapSslPair()
+        return connectSocketInternal(hostIp = hostIp, port = port, sslContext = sslContext)
+    }
+
+    private suspend fun connectSocketInternal(
+        hostIp: String,
+        port: Int,
+        sslContext: SSLContext
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             disconnectClientSocket()
-            val (sslContext, _) = securityManager.createClientPinnedSslPair(expectedCertSha256)
             val socket = sslContext.socketFactory.createSocket() as SSLSocket
             socket.connect(InetSocketAddress(hostIp, port), 3_000)
             socket.soTimeout = 3_000
@@ -361,13 +505,15 @@ class WifiTransport(
 
             val serverCert = socket.session.peerCertificates.firstOrNull()
                 ?: throw SecurityException("Host presented no TLS certificate")
-            val serverCertHash = java.security.MessageDigest.getInstance("SHA-256")
+            val serverCertHash = MessageDigest.getInstance("SHA-256")
                 .digest(serverCert.encoded)
-                .joinToString("") { "%02x".format(it) }
+                .toHex()
 
-            socket.soTimeout = 6_500 // 6s heartbeat timeout supervision
+            socket.soTimeout = PAIRING_SO_TIMEOUT_MS
             val dis = DataInputStream(socket.inputStream)
             val dos = DataOutputStream(socket.outputStream)
+            val manualClose = AtomicBoolean(false)
+            clientManualCloseFlag = manualClose
             clientSocket = socket
             clientOutput = dos
 
@@ -384,9 +530,16 @@ class WifiTransport(
                         MisuLogger.logNetwork("RECV", msg.type.name, msg.seq, msg.epoch, len)
                         _incoming.emit("HOST" to msg)
                     }
+                    if (!manualClose.get() && isActive) {
+                        _peerDisconnected.tryEmit("HOST")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     MisuLogger.logError("CLIENT_SOCKET", "Disconnected from Host: ${e.message}")
-                    _peerDisconnected.tryEmit("HOST")
+                    if (!manualClose.get() && isActive) {
+                        _peerDisconnected.tryEmit("HOST")
+                    }
                 } finally {
                     runCatching { socket.close() }
                 }
@@ -455,12 +608,26 @@ class WifiTransport(
                 destinationFile.delete()
             }
 
-            val (sslContext, trustManager) = securityManager.createClientPinnedSslPair(pinnedCertSha256)
-            val okHttpClient = OkHttpClient.Builder()
+            val cleanPin = pinnedCertSha256.trim().lowercase(Locale.ROOT)
+            require(cleanPin.length == 64) { "Strict 64-hex TLS certificate pin is required for download" }
+
+            val (sslContext, trustManager) = securityManager.createClientPinnedSslPair(cleanPin)
+            val pinnedHostnameVerifier = HostnameVerifier { hostname, session ->
+                if (hostname != hostIp) return@HostnameVerifier false
+                val peerCert = runCatching {
+                    session.peerCertificates.firstOrNull() as? X509Certificate
+                }.getOrNull() ?: return@HostnameVerifier false
+                val actualHash = MessageDigest.getInstance("SHA-256")
+                    .digest(peerCert.encoded)
+                    .toHex()
+                MessageDigest.isEqual(
+                    cleanPin.toByteArray(Charsets.UTF_8),
+                    actualHash.toByteArray(Charsets.UTF_8)
+                )
+            }
+            val okHttpClient = sharedBaseOkHttpClient.newBuilder()
                 .sslSocketFactory(sslContext.socketFactory, trustManager)
-                .hostnameVerifier { _, _ -> true } // Identity is verified via strict SHA-256 cert pinning in trustManager
-                .connectTimeout(3, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
+                .hostnameVerifier(pinnedHostnameVerifier)
                 .build()
 
             val url = "https://$hostIp:$port/file?deviceId=$deviceId&fileId=$fileId&token=$token"
@@ -475,10 +642,11 @@ class WifiTransport(
                     throw IllegalStateException("HTTPS file transfer failed with HTTP ${response.code}")
                 }
                 val body = response.body ?: throw IllegalStateException("Empty HTTPS file response body")
+                val appendToExisting = resumeOffset > 0L && response.code == 206
                 body.byteStream().use { input ->
-                    FileOutputStream(destinationFile, resumeOffset > 0L).use { output ->
+                    FileOutputStream(destinationFile, appendToExisting).use { output ->
                         val buffer = ByteArray(32 * 1024)
-                        var totalDownloaded = resumeOffset
+                        var totalDownloaded = if (appendToExisting) resumeOffset else 0L
                         var read: Int
                         while (input.read(buffer).also { read = it } != -1) {
                             output.write(buffer, 0, read)
@@ -509,6 +677,8 @@ class WifiTransport(
     }
 
     private fun disconnectClientSocket() {
+        clientManualCloseFlag?.set(true)
+        clientManualCloseFlag = null
         clientReadJob?.cancel()
         clientReadJob = null
         clientOutput = null
@@ -523,6 +693,8 @@ class WifiTransport(
         hostPeerOutputs.clear()
         hostPeerSockets.values.forEach { runCatching { it.close() } }
         hostPeerSockets.clear()
+        activeAcceptedSockets.forEach { runCatching { it.close() } }
+        activeAcceptedSockets.clear()
         runCatching { sslServerSocket?.close() }
         sslServerSocket = null
         halfOpenConnections.set(0)
@@ -531,6 +703,8 @@ class WifiTransport(
     companion object {
         private const val MAX_HALF_OPEN_CONNECTIONS = 10
         private const val MAX_FRAME_BYTES = 2 * 1024 * 1024
+        private const val PAIRING_SO_TIMEOUT_MS = 60_000
+        private const val ACTIVE_HEARTBEAT_SO_TIMEOUT_MS = 15_000
     }
 }
 
@@ -546,6 +720,9 @@ class WifiNetworkHelper(private val context: Context) {
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var hostMulticastLock: WifiManager.MulticastLock? = null
+    private var nsdResolveJob: Job? = null
+    private var nsdResolveChannel: Channel<NsdServiceInfo>? = null
 
     /**
      * Returns the real IPv4 address of the active Wi-Fi or Hotspot/SoftAP interface,
@@ -575,7 +752,8 @@ class WifiNetworkHelper(private val context: Context) {
                 for (network in candidateNetworks) {
                     val caps = cm.getNetworkCapabilities(network) ?: continue
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                     ) {
                         val linkProps = cm.getLinkProperties(network) ?: continue
                         val ipv4 = linkProps.linkAddresses
@@ -599,7 +777,7 @@ class WifiNetworkHelper(private val context: Context) {
             }.getOrDefault(emptyList())
 
             val wifiOrHotspotIfaces = interfaces.filter { iface ->
-                val name = iface.name.lowercase()
+                val name = iface.name.lowercase(Locale.ROOT)
                 val isCellularOrVirtual = name.contains("rmnet") ||
                     name.contains("ccmni") ||
                     name.contains("pdp") ||
@@ -675,13 +853,18 @@ class WifiNetworkHelper(private val context: Context) {
      */
     fun generateRotatingNsdId(): String {
         val randomBytes = ByteArray(4).also { SecureRandom().nextBytes(it) }
-        val hex = randomBytes.joinToString("") { "%02x".format(it) }
+        val hex = randomBytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
         return "misu-$hex"
     }
 
     fun startNsdAdvertising(rotatingServiceId: String, port: Int) {
         stopNsdAdvertising()
         try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            hostMulticastLock = wm?.createMulticastLock("misu_nsd_host_multicast")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
             val info = NsdServiceInfo().apply {
                 serviceName = rotatingServiceId
                 serviceType = NSD_SERVICE_TYPE
@@ -709,6 +892,12 @@ class WifiNetworkHelper(private val context: Context) {
             registrationListener?.let { nsdManager?.unregisterService(it) }
         }
         registrationListener = null
+        runCatching {
+            if (hostMulticastLock?.isHeld == true) {
+                hostMulticastLock?.release()
+            }
+        }
+        hostMulticastLock = null
     }
 
     fun startNsdDiscovery(
@@ -723,6 +912,27 @@ class WifiNetworkHelper(private val context: Context) {
                 acquire()
             }
 
+            // Serialize NsdManager.resolveService calls so concurrent discoveries never hit FAILURE_ALREADY_ACTIVE
+            val resolveQueue = Channel<NsdServiceInfo>(Channel.UNLIMITED)
+            nsdResolveChannel = resolveQueue
+            nsdResolveJob = scope.launch(Dispatchers.IO) {
+                for (serviceInfo in resolveQueue) {
+                    val resolved = resolveServiceSequentially(serviceInfo) ?: continue
+                    val hostIp = extractIpv4HostAddress(resolved) ?: continue
+                    val port = resolved.port
+                    if (port <= 0) continue
+                    val reachable = probeTcpReachability(hostIp, port, timeoutMs = 2_000)
+                    onHostDiscovered(
+                        DiscoveredHost(
+                            rotatingNsdId = resolved.serviceName,
+                            hostIp = hostIp,
+                            port = port,
+                            reachable = reachable
+                        )
+                    )
+                }
+            }
+
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(regType: String?) {
                     MisuLogger.logInfo("NSD", "Started mDNS discovery for $NSD_SERVICE_TYPE")
@@ -731,29 +941,7 @@ class WifiNetworkHelper(private val context: Context) {
                 override fun onServiceFound(service: NsdServiceInfo?) {
                     val info = service ?: return
                     if (info.serviceType.contains("_misuplayer._tcp")) {
-                        @Suppress("DEPRECATION")
-                        nsdManager?.resolveService(info, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
-                                MisuLogger.logError("NSD", "Failed to resolve ${serviceInfo?.serviceName} (code=$errorCode)")
-                            }
-
-                            override fun onServiceResolved(resolvedInfo: NsdServiceInfo?) {
-                                val resolved = resolvedInfo ?: return
-                                val hostIp = resolved.host?.hostAddress ?: return
-                                val port = resolved.port
-                                scope.launch(Dispatchers.IO) {
-                                    val reachable = probeTcpReachability(hostIp, port, timeoutMs = 2_000)
-                                    onHostDiscovered(
-                                        DiscoveredHost(
-                                            rotatingNsdId = resolved.serviceName,
-                                            hostIp = hostIp,
-                                            port = port,
-                                            reachable = reachable
-                                        )
-                                    )
-                                }
-                            }
-                        })
+                        resolveQueue.trySend(info)
                     }
                 }
 
@@ -768,7 +956,40 @@ class WifiNetworkHelper(private val context: Context) {
             nsdManager?.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (e: Exception) {
             MisuLogger.logError("NSD", "Error starting NSD discovery: ${e.message}")
+            stopNsdDiscovery()
         }
+    }
+
+    private suspend fun resolveServiceSequentially(service: NsdServiceInfo): NsdServiceInfo? {
+        val manager = nsdManager ?: return null
+        val result = CompletableDeferred<NsdServiceInfo?>()
+        runCatching {
+            @Suppress("DEPRECATION")
+            manager.resolveService(service, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
+                    MisuLogger.logError("NSD", "Failed to resolve ${serviceInfo?.serviceName} (code=$errorCode)")
+                    result.complete(null)
+                }
+
+                override fun onServiceResolved(resolvedInfo: NsdServiceInfo?) {
+                    result.complete(resolvedInfo)
+                }
+            })
+        }.onFailure { err ->
+            MisuLogger.logError("NSD", "resolveService failed: ${err.message}")
+            result.complete(null)
+        }
+        return withTimeoutOrNull(4_000L) { result.await() }
+    }
+
+    private fun extractIpv4HostAddress(resolved: NsdServiceInfo): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val ipv4 = resolved.hostAddresses.filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress
+            if (!ipv4.isNullOrBlank()) return ipv4
+        }
+        @Suppress("DEPRECATION")
+        val legacyHost = resolved.host ?: return null
+        return if (legacyHost is Inet4Address) legacyHost.hostAddress else null
     }
 
     fun stopNsdDiscovery() {
@@ -776,6 +997,10 @@ class WifiNetworkHelper(private val context: Context) {
             discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
         }
         discoveryListener = null
+        nsdResolveChannel?.close()
+        nsdResolveChannel = null
+        nsdResolveJob?.cancel()
+        nsdResolveJob = null
         runCatching {
             if (multicastLock?.isHeld == true) {
                 multicastLock?.release()

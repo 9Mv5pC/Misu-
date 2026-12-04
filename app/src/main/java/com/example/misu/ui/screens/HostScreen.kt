@@ -2,6 +2,8 @@ package com.example.misu.ui.screens
 
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import androidx.core.graphics.createBitmap
+import java.util.Locale
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -558,7 +560,7 @@ fun HostScreen(
                                     },
                                     supportingContent = {
                                         Text(
-                                            text = "${peer.phase.name} • Sync error: ${"%.1f".format(peer.syncErrorMs)} ms • Download: ${peer.downloadProgressPercent}%",
+                                            text = "${peer.phase.name} • Sync error: ${"%.1f".format(Locale.US, peer.syncErrorMs)} ms • Download: ${peer.downloadProgressPercent}%",
                                             style = MaterialTheme.typography.bodyLarge
                                         )
                                     },
@@ -646,7 +648,7 @@ fun generateZxingQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
                 pixels[offset + x] = if (bitMatrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE
             }
         }
-        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+        createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
             setPixels(pixels, 0, width, 0, 0, width, height)
         }
     } catch (_: Exception) {
@@ -656,12 +658,12 @@ fun generateZxingQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
 
 fun formatBytesToMb(bytes: Long): String {
     val mb = bytes.toDouble() / (1024.0 * 1024.0)
-    return if (mb >= 1.0) "%.2f MB".format(mb) else "${bytes / 1024L} KB"
+    return if (mb >= 1.0) "%.2f MB".format(Locale.US, mb) else "${bytes / 1024L} KB"
 }
 
 fun formatDurationText(durationMs: Long): String {
     val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
     val min = totalSec / 60L
     val sec = totalSec % 60L
-    return "%02d:%02d".format(min, sec)
+    return "%02d:%02d".format(Locale.US, min, sec)
 }

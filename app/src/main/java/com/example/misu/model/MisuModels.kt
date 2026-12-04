@@ -50,6 +50,7 @@ object MisuJsonCodec {
                         'r' -> sb.append('\r')
                         't' -> sb.append('\t')
                         'u' -> {
+                            require(i + 4 <= end) { "Truncated unicode escape at $i" }
                             val hex = s.substring(i, i + 4)
                             sb.append(hex.toInt(16).toChar())
                             i += 4
@@ -308,14 +309,27 @@ data class QrPairingPayload(
     }
 
     companion object {
+        private val HEX_32 = Regex("^[0-9a-fA-F]{32}$")
+        private val HEX_64 = Regex("^[0-9a-fA-F]{64}$")
+
         fun fromScannedString(raw: String): Result<QrPairingPayload> = runCatching {
             val map = MisuJsonCodec.decodeFlatObject(raw)
+            val ip = map.getValue("ip").trim()
+            require(ip.isNotEmpty()) { "Missing host IP in QR" }
+            val port = map.getValue("port").toInt()
+            require(port in 1..65535) { "Invalid port in QR: $port" }
+            val sessionId = map.getValue("sessionId").trim()
+            require(sessionId.isNotEmpty()) { "Missing sessionId in QR" }
+            val secretHex = map.getValue("secret").trim()
+            require(HEX_32.matches(secretHex)) { "Invalid 128-bit secret in QR" }
+            val certSha256 = map.getValue("certSha256").trim()
+            require(HEX_64.matches(certSha256)) { "Invalid TLS SHA-256 pin in QR" }
             QrPairingPayload(
-                ip = map.getValue("ip"),
-                port = map.getValue("port").toInt(),
-                sessionId = map.getValue("sessionId"),
-                secretHex = map.getValue("secret"),
-                certSha256 = map.getValue("certSha256"),
+                ip = ip,
+                port = port,
+                sessionId = sessionId,
+                secretHex = secretHex,
+                certSha256 = certSha256,
                 expiresAtEpochMs = map.getValue("expiry").toLong(),
                 consumed = false
             )

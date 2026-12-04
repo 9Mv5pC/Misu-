@@ -25,6 +25,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -200,7 +201,7 @@ class AudioTrackRepository(private val context: Context) {
         }
     }
 
-    fun registerDownloadedClientFile(
+    suspend fun registerDownloadedClientFile(
         fileId: String,
         title: String,
         artist: String,
@@ -209,7 +210,7 @@ class AudioTrackRepository(private val context: Context) {
         sha256: String,
         mimeType: String,
         file: File
-    ): TrackMetadata {
+    ): TrackMetadata = withContext(Dispatchers.IO) {
         var artworkBytes: ByteArray? = null
         val retriever = MediaMetadataRetriever()
         try {
@@ -234,7 +235,7 @@ class AudioTrackRepository(private val context: Context) {
         )
         opaqueFileRegistry[fileId] = file
         trackMetadataRegistry[fileId] = metadata
-        return metadata
+        metadata
     }
 
     fun resolveOpaqueFile(fileId: String): File? = opaqueFileRegistry[fileId]
@@ -252,22 +253,23 @@ class AudioTrackRepository(private val context: Context) {
      * decoder exists for [mimeType]. Really returns false when unsupported.
      */
     fun isAudioCodecSupported(mimeType: String): Boolean {
-        val normalized = mimeType.trim().lowercase()
+        val normalized = mimeType.trim().lowercase(Locale.ROOT)
         if (normalized.isEmpty()) return false
         if (normalized == "audio/wav" || normalized == "audio/x-wav" || normalized == "audio/raw") {
             return true
         }
-        val mappedMime = when (normalized) {
-            "audio/mp3" -> "audio/mpeg"
-            "audio/m4a", "audio/mp4" -> "audio/mp4a-latm"
-            "audio/ogg" -> "audio/vorbis"
-            else -> normalized
+        val candidateMimes = when (normalized) {
+            "audio/mp3", "audio/x-mpeg" -> listOf("audio/mpeg", normalized)
+            "audio/m4a", "audio/x-m4a", "audio/mp4", "audio/aac", "audio/x-aac", "audio/aac-adts" ->
+                listOf("audio/mp4a-latm", normalized)
+            "audio/ogg", "application/ogg" -> listOf("audio/vorbis", "audio/opus", normalized)
+            "audio/x-flac" -> listOf("audio/flac", normalized)
+            else -> listOf(normalized)
         }
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         return codecList.codecInfos.any { info ->
             !info.isEncoder && info.supportedTypes.any { supported ->
-                supported.equals(mappedMime, ignoreCase = true) ||
-                    supported.equals(normalized, ignoreCase = true)
+                candidateMimes.any { candidate -> supported.equals(candidate, ignoreCase = true) }
             }
         }
     }

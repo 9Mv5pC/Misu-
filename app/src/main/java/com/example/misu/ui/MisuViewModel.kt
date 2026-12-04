@@ -1,10 +1,13 @@
 package com.example.misu.ui
 
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.media.AudioManager
 import android.net.Uri
+import android.os.IBinder
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.misu.data.PersistedSettings
@@ -19,11 +22,13 @@ import com.example.misu.player.MisuSessionOrchestrator
 import com.example.misu.util.HardwareTestBeepGenerator
 import com.example.misu.util.MisuLogEntry
 import com.example.misu.util.MisuLogger
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -41,15 +46,23 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext: Context = application.applicationContext
     private val settingsRepository = SettingsRepository(appContext)
 
-    // Reuse MisuPlaybackService orchestrator if already initialized, or fallback until service starts
-    private var activeOrchestrator: MisuSessionOrchestrator =
+    private var activeOrchestrator: MisuSessionOrchestrator? =
         MisuPlaybackService.sharedOrchestratorFlow.value
-            ?: MisuSessionOrchestrator(appContext, viewModelScope, exoPlayerProvider = { null })
 
-    private var stateForwardJob: Job? = null
-
-    private val _sessionState = MutableStateFlow(activeOrchestrator.sessionState.value)
+    private val _sessionState = MutableStateFlow(activeOrchestrator?.sessionState?.value ?: SessionState())
     val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
+
+    private var isServiceBound = false
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? MisuPlaybackService.LocalBinder ?: return
+            activeOrchestrator = binder.getService().orchestrator
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            activeOrchestrator = MisuPlaybackService.sharedOrchestratorFlow.value
+        }
+    }
 
     val settingsState: StateFlow<PersistedSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -66,32 +79,49 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
     val volumeFraction: StateFlow<Float> = _volumeFraction.asStateFlow()
 
     init {
-        observeOrchestrator(activeOrchestrator)
-        startMediaSessionService()
+        startAndBindMediaSessionService()
         viewModelScope.launch {
-            MisuPlaybackService.sharedOrchestratorFlow.collect { serviceOrchestrator ->
-                if (serviceOrchestrator != null && serviceOrchestrator !== activeOrchestrator) {
+            MisuPlaybackService.sharedOrchestratorFlow
+                .filterNotNull()
+                .collectLatest { serviceOrchestrator ->
                     activeOrchestrator = serviceOrchestrator
-                    observeOrchestrator(serviceOrchestrator)
+                    serviceOrchestrator.sessionState.collect { state ->
+                        _sessionState.value = state
+                    }
                 }
-            }
         }
     }
 
-    private fun startMediaSessionService() {
+    private fun startAndBindMediaSessionService() {
         runCatching {
-            val intent = Intent(appContext, MisuPlaybackService::class.java)
-            appContext.startService(intent)
+            val startIntent = Intent(appContext, MisuPlaybackService::class.java)
+            appContext.startService(startIntent)
+            val bindIntent = Intent(appContext, MisuPlaybackService::class.java).apply {
+                action = MisuPlaybackService.ACTION_LOCAL_BIND
+            }
+            isServiceBound = appContext.bindService(bindIntent, serviceConnection, Context.BIND_AUTO_CREATE)
         }
     }
 
-    private fun observeOrchestrator(orchestrator: MisuSessionOrchestrator) {
-        stateForwardJob?.cancel()
-        stateForwardJob = viewModelScope.launch {
-            orchestrator.sessionState.collect { state ->
-                _sessionState.value = state
+    private inline fun withOrchestrator(crossinline block: (MisuSessionOrchestrator) -> Unit) {
+        val current = activeOrchestrator ?: MisuPlaybackService.sharedOrchestratorFlow.value
+        if (current != null) {
+            block(current)
+        } else {
+            viewModelScope.launch {
+                val resolved = MisuPlaybackService.sharedOrchestratorFlow.filterNotNull().first()
+                activeOrchestrator = resolved
+                block(resolved)
             }
         }
+    }
+
+    override fun onCleared() {
+        if (isServiceBound) {
+            runCatching { appContext.unbindService(serviceConnection) }
+            isServiceBound = false
+        }
+        super.onCleared()
     }
 
     private fun readCurrentVolumeFraction(): Float {
@@ -120,32 +150,33 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Host actions
-    fun startHostSession() = activeOrchestrator.startHostSession()
-    fun refreshHostQrAndPin() = activeOrchestrator.refreshHostQrAndPin()
-    fun setJoinWindowOpen(open: Boolean) = activeOrchestrator.setJoinWindowOpen(open)
-    fun loadHostSafAudioFile(uri: Uri) = activeOrchestrator.loadHostSafAudioFile(uri)
-    fun approveJoinRequest(request: PairingRequest) = activeOrchestrator.approveJoinRequest(request)
-    fun rejectJoinRequest(request: PairingRequest) = activeOrchestrator.rejectJoinRequest(request)
-    fun kickPeer(deviceId: String) = activeOrchestrator.kickPeer(deviceId)
+    fun startHostSession() = withOrchestrator { it.startHostSession() }
+    fun refreshHostQrAndPin() = withOrchestrator { it.refreshHostQrAndPin() }
+    fun setJoinWindowOpen(open: Boolean) = withOrchestrator { it.setJoinWindowOpen(open) }
+    fun loadHostSafAudioFile(uri: Uri) = withOrchestrator { it.loadHostSafAudioFile(uri) }
+    fun approveJoinRequest(request: PairingRequest) = withOrchestrator { it.approveJoinRequest(request) }
+    fun rejectJoinRequest(request: PairingRequest) = withOrchestrator { it.rejectJoinRequest(request) }
+    fun kickPeer(deviceId: String) = withOrchestrator { it.kickPeer(deviceId) }
     fun canHostStartPlayback(forceStartAnyway: Boolean = false): Boolean =
-        activeOrchestrator.canHostStartPlayback(forceStartAnyway)
+        (activeOrchestrator ?: MisuPlaybackService.sharedOrchestratorFlow.value)
+            ?.canHostStartPlayback(forceStartAnyway) == true
 
     // Playback actions
     fun hostPlaySynchronized(forceStartAnyway: Boolean = false) =
-        activeOrchestrator.hostPlaySynchronized(forceStartAnyway)
-    fun hostPauseSynchronized() = activeOrchestrator.hostPauseSynchronized()
-    fun hostSeekSynchronized(positionMs: Long) = activeOrchestrator.hostSeekSynchronized(positionMs)
-    fun hostSkipPrevious() = activeOrchestrator.hostSkipPreviousOrRestart()
-    fun hostSkipNext() = activeOrchestrator.hostSkipNext()
-    fun endOrLeaveSession() = activeOrchestrator.endOrLeaveSession()
+        withOrchestrator { it.hostPlaySynchronized(forceStartAnyway) }
+    fun hostPauseSynchronized() = withOrchestrator { it.hostPauseSynchronized() }
+    fun hostSeekSynchronized(positionMs: Long) = withOrchestrator { it.hostSeekSynchronized(positionMs) }
+    fun hostSkipPrevious() = withOrchestrator { it.hostSkipPreviousOrRestart() }
+    fun hostSkipNext() = withOrchestrator { it.hostSkipNext() }
+    fun endOrLeaveSession() = withOrchestrator { it.endOrLeaveSession() }
 
     // Client Join actions
-    fun startClientNsdDiscovery() = activeOrchestrator.startClientNsdDiscovery()
-    fun stopClientNsdDiscovery() = activeOrchestrator.stopClientNsdDiscovery()
-    fun joinSessionWithQr(qr: QrPairingPayload) = activeOrchestrator.joinSessionWithQr(qr)
+    fun startClientNsdDiscovery() = withOrchestrator { it.startClientNsdDiscovery() }
+    fun stopClientNsdDiscovery() = withOrchestrator { it.stopClientNsdDiscovery() }
+    fun joinSessionWithQr(qr: QrPairingPayload) = withOrchestrator { it.joinSessionWithQr(qr) }
     fun joinSessionWithManualPin(hostIp: String, port: Int, pin: String) =
-        activeOrchestrator.joinSessionWithManualPin(hostIp, port, pin)
-    fun runClientClockSyncBurst() = activeOrchestrator.startClientClockSyncBurst()
+        withOrchestrator { it.joinSessionWithManualPin(hostIp, port, pin) }
+    fun runClientClockSyncBurst() = withOrchestrator { it.startClientClockSyncBurst() }
 
     // Settings actions
     fun setLatencyOffsetMs(offsetMs: Int) {
@@ -180,10 +211,12 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshSystemStatus() {
-        activeOrchestrator.refreshSystemStatus(
-            wifiLockHeld = _sessionState.value.wifiLockHeld,
-            wakeLockHeld = _sessionState.value.wakeLockHeld
-        )
+        withOrchestrator {
+            it.refreshSystemStatus(
+                wifiLockHeld = _sessionState.value.wifiLockHeld,
+                wakeLockHeld = _sessionState.value.wakeLockHeld
+            )
+        }
     }
 
     fun clearDebugLogs() {
