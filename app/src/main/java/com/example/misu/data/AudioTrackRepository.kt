@@ -126,7 +126,7 @@ class AudioTrackRepository(private val context: Context) {
                 }
             }
 
-            val mimeType = context.contentResolver.getType(uri) ?: "audio/mpeg"
+            val mimeType = resolveAudioMimeType(uri, displayName)
             if (!isAudioCodecSupported(mimeType)) {
                 MisuLogger.logSecurity(false, "CODEC_CHECK", "MediaCodecList has no decoder for $mimeType")
                 throw IllegalArgumentException("Device MediaCodecList does not support MIME type: $mimeType")
@@ -248,6 +248,27 @@ class AudioTrackRepository(private val context: Context) {
         return stat.availableBytes > (requiredBytes + 10L * 1024L * 1024L)
     }
 
+    private fun resolveAudioMimeType(uri: Uri, displayName: String): String {
+        val rawMime = context.contentResolver.getType(uri)?.trim()?.lowercase(Locale.ROOT)
+        if (!rawMime.isNullOrBlank() &&
+            rawMime != "application/octet-stream" &&
+            rawMime != "audio/*"
+        ) {
+            return rawMime
+        }
+        return when (displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+            "mp3" -> "audio/mpeg"
+            "m4a", "mp4" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg", "oga" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "webm", "weba" -> "audio/webm"
+            else -> "audio/mpeg"
+        }
+    }
+
     /**
      * Queries Android's real MediaCodecList(MediaCodecList.REGULAR_CODECS) to verify whether a
      * decoder exists for [mimeType]. Really returns false when unsupported.
@@ -255,15 +276,22 @@ class AudioTrackRepository(private val context: Context) {
     fun isAudioCodecSupported(mimeType: String): Boolean {
         val normalized = mimeType.trim().lowercase(Locale.ROOT)
         if (normalized.isEmpty()) return false
-        if (normalized == "audio/wav" || normalized == "audio/x-wav" || normalized == "audio/raw") {
+        if (normalized == "audio/wav" ||
+            normalized == "audio/x-wav" ||
+            normalized == "audio/wave" ||
+            normalized == "audio/vnd.wave" ||
+            normalized == "audio/raw"
+        ) {
             return true
         }
         val candidateMimes = when (normalized) {
-            "audio/mp3", "audio/x-mpeg" -> listOf("audio/mpeg", normalized)
-            "audio/m4a", "audio/x-m4a", "audio/mp4", "audio/aac", "audio/x-aac", "audio/aac-adts" ->
+            "audio/mp3", "audio/x-mp3", "audio/mpeg3", "audio/x-mpeg-3", "audio/x-mpeg" ->
+                listOf("audio/mpeg", normalized)
+            "audio/m4a", "audio/x-m4a", "audio/mp4", "audio/aac", "audio/x-aac", "audio/aacp", "audio/aac-adts" ->
                 listOf("audio/mp4a-latm", normalized)
             "audio/ogg", "application/ogg" -> listOf("audio/vorbis", "audio/opus", normalized)
             "audio/x-flac" -> listOf("audio/flac", normalized)
+            "audio/weba" -> listOf("audio/webm", "audio/opus", "audio/vorbis", normalized)
             else -> listOf(normalized)
         }
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)

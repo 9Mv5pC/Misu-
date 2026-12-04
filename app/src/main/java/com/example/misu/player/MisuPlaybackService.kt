@@ -1,5 +1,6 @@
 package com.example.misu.player
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -13,15 +14,19 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -61,6 +66,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -92,7 +99,9 @@ class MisuSessionOrchestrator(
     val trackRepository = AudioTrackRepository(context)
     val settingsRepository = SettingsRepository(context)
     val wifiHelper = WifiNetworkHelper(context)
-    val wifiTransport = WifiTransport(securityManager, trackRepository, scope)
+    val wifiTransport = WifiTransport(securityManager, trackRepository, scope) {
+        wifiHelper.findWifiNetwork()
+    }
 
     private val seqCounter = AtomicLong(1L)
     private val pendingPings = ConcurrentHashMap<Long, Long>() // pingSeq -> t0ClientSendNanos
@@ -167,6 +176,25 @@ class MisuSessionOrchestrator(
                     val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
                     _sessionState.update { state ->
                         state.copy(trackDurationMs = if (dur > 0) dur else (state.currentTrack?.durationMs ?: 0L))
+                    }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    val state = _sessionState.value
+                    if (state.role == SessionRole.HOST) {
+                        scope.launch {
+                            hostHandleTrackEnded()
+                        }
+                    } else if (state.role == SessionRole.CLIENT) {
+                        player.playbackParameters = PlaybackParameters(1.00f)
+                        player.pause()
+                        _sessionState.update {
+                            it.copy(isPlaying = false, playbackSpeed = 1.00f)
+                        }
+                    } else {
+                        player.pause()
+                        player.seekTo(0L)
+                        _sessionState.update {
+                            it.copy(isPlaying = false, playbackPositionMs = 0L)
+                        }
                     }
                 }
             }
@@ -289,6 +317,10 @@ class MisuSessionOrchestrator(
             wifiHelper.startNsdAdvertising(rotatingNsd, boundPort)
             stateMachine.reset()
             stateMachine.transitionTo(ProtocolPhase.PAIRING)
+            val hasExistingTrack = _sessionState.value.currentTrack != null
+            if (hasExistingTrack) {
+                stateMachine.transitionTo(ProtocolPhase.READY)
+            }
             onSessionActiveChanged?.invoke(true)
 
             _sessionState.update { state ->
@@ -626,8 +658,24 @@ class MisuSessionOrchestrator(
 
         scope.launch {
             val player = exoPlayerProvider() ?: return@launch
-            val posMs = player.currentPosition.coerceAtLeast(0L)
-            val leadNanos = if (state.connectedPeers.isEmpty()) 40_000_000L else 260_000_000L
+            val rawPosMs = withContext(Dispatchers.Main) {
+                val atEnd = player.playbackState == Player.STATE_ENDED ||
+                    (state.trackDurationMs > 0L && player.currentPosition >= state.trackDurationMs - 200L)
+                if (atEnd) {
+                    player.seekTo(0L)
+                    0L
+                } else {
+                    player.currentPosition.coerceAtLeast(0L)
+                }
+            }
+            val posMs = rawPosMs
+            val localLatencyNanos = (state.hardwareOutputLatencyMs + state.manualLatencyOffsetMs)
+                .coerceAtLeast(0) * 1_000_000L
+            val leadNanos = if (state.connectedPeers.isEmpty()) {
+                maxOf(50_000_000L, localLatencyNanos + 30_000_000L)
+            } else {
+                maxOf(450_000_000L, localLatencyNanos + 200_000_000L)
+            }
             val startAtHostNanos = SystemMonotonicClock.elapsedRealtimeNanos() + leadNanos
 
             val payload = JSONObject().apply {
@@ -655,6 +703,39 @@ class MisuSessionOrchestrator(
                 targetLocalMonotonicNanos = startAtHostNanos -
                     ((state.hardwareOutputLatencyMs + state.manualLatencyOffsetMs) * 1_000_000L),
                 positionMs = posMs
+            )
+        }
+    }
+
+    private suspend fun hostHandleTrackEnded() {
+        val state = _sessionState.value
+        if (state.role != SessionRole.HOST) return
+        scheduledPlayJob?.cancel()
+        withContext(Dispatchers.Main) {
+            exoPlayerProvider()?.let { player ->
+                player.pause()
+                player.seekTo(0L)
+            }
+        }
+        val payload = JSONObject().apply {
+            put("positionMs", 0L)
+            put("hostTimeNanos", SystemMonotonicClock.elapsedRealtimeNanos())
+        }.toString()
+        for (peer in state.connectedPeers) {
+            sendEncryptedControlMessage(
+                targetPeerId = peer.deviceId,
+                type = MessageType.PAUSE,
+                plaintextPayload = payload
+            )
+        }
+        stateMachine.transitionTo(ProtocolPhase.PAUSED)
+        _sessionState.update {
+            it.copy(
+                phase = ProtocolPhase.PAUSED,
+                isPlaying = false,
+                playbackPositionMs = 0L,
+                playbackSpeed = 1.00f,
+                connectedPeers = it.connectedPeers.map { p -> p.copy(phase = ProtocolPhase.PAUSED) }
             )
         }
     }
@@ -798,6 +879,9 @@ class MisuSessionOrchestrator(
         }
         wifiHelper.startNsdDiscovery(scope) { host ->
             _sessionState.update { state ->
+                if (state.rotatingNsdId.isNotBlank() && host.rotatingNsdId == state.rotatingNsdId) {
+                    return@update state
+                }
                 val list = (state.discoveredHosts.filterNot { it.rotatingNsdId == host.rotatingNsdId } + host)
                 val isolationSuspected = list.any { !it.reachable }
                 state.copy(
@@ -1388,7 +1472,10 @@ class MisuSessionOrchestrator(
                     val hostPosMs = withContext(Dispatchers.Main) {
                         exoPlayerProvider()?.currentPosition?.coerceAtLeast(0L) ?: _sessionState.value.playbackPositionMs
                     }
-                    val leadNanos = 260_000_000L
+                    val currentState = _sessionState.value
+                    val hostLatencyNanos = (currentState.hardwareOutputLatencyMs + currentState.manualLatencyOffsetMs)
+                        .coerceAtLeast(0) * 1_000_000L
+                    val leadNanos = maxOf(450_000_000L, hostLatencyNanos + 200_000_000L)
                     val startAtHostNanos = SystemMonotonicClock.elapsedRealtimeNanos() + leadNanos
                     val playPayload = JSONObject().apply {
                         put("startAtHostTimeNanos", startAtHostNanos)
@@ -1784,6 +1871,11 @@ class MisuSessionOrchestrator(
                 val hostOutputLatencyMs = json.optInt("hostOutputLatencyMs", 0)
 
                 if (!hostPlaying) return
+                if (scheduledPlayJob?.isActive == true || state.phase != ProtocolPhase.PLAYING) return
+                val isClientActuallyPlaying = withContext(Dispatchers.Main) {
+                    exoPlayerProvider()?.isPlaying == true
+                }
+                if (!isClientActuallyPlaying) return
                 val nowLocalNanos = SystemMonotonicClock.elapsedRealtimeNanos()
                 val nowEstimatedHostNanos = nowLocalNanos + clockSyncEngine.currentOffsetNanos()
                 val elapsedSinceHostBeaconMs = (nowEstimatedHostNanos - hostTimeNanos) / 1_000_000.0
@@ -1830,18 +1922,28 @@ class MisuSessionOrchestrator(
 
                 val json = JSONObject(decrypted)
                 val posMs = json.optLong("positionMs", 0L)
+                val hostPlaying = json.optBoolean("isPlaying", false)
                 withContext(Dispatchers.Main) {
-                    exoPlayerProvider()?.seekTo(posMs)
+                    exoPlayerProvider()?.let { player ->
+                        if (!hostPlaying) player.pause()
+                        player.seekTo(posMs)
+                    }
                 }
-                _sessionState.update { it.copy(playbackPositionMs = posMs) }
+                if (!hostPlaying) {
+                    stateMachine.transitionTo(ProtocolPhase.PAUSED)
+                }
+                _sessionState.update {
+                    it.copy(
+                        phase = if (!hostPlaying) ProtocolPhase.PAUSED else it.phase,
+                        isPlaying = hostPlaying,
+                        playbackPositionMs = posMs
+                    )
+                }
             }
 
             MessageType.KICK -> {
                 clientApprovedForReconnect = false
-                endOrLeaveSession()
-                _sessionState.update {
-                    it.copy(errorMessage = "Removed from session by Host")
-                }
+                endOrLeaveSession(finalErrorMessage = "Removed from session by Host")
             }
 
             else -> Unit
@@ -2064,11 +2166,11 @@ class MisuSessionOrchestrator(
                 }
             }
 
-            val actualTriggerNanos = SystemMonotonicClock.elapsedRealtimeNanos()
-            val triggerErrorMs = (actualTriggerNanos - targetLocalMonotonicNanos) / 1_000_000.0
-
+            var triggerErrorMs = 0.0
             withContext(Dispatchers.Main) {
                 val player = exoPlayerProvider() ?: return@withContext
+                val actualTriggerNanos = SystemMonotonicClock.elapsedRealtimeNanos()
+                triggerErrorMs = (actualTriggerNanos - targetLocalMonotonicNanos) / 1_000_000.0
                 if (triggerErrorMs > 15.0) {
                     player.seekTo((positionMs + triggerErrorMs.toLong()).coerceAtLeast(0L))
                 }
@@ -2415,9 +2517,9 @@ class MisuSessionOrchestrator(
      * Zeroes all keys, stops servers/discovery, deletes downloaded audio cache, stops playback,
      * and releases locks.
      */
-    fun endOrLeaveSession() {
+    fun endOrLeaveSession(finalErrorMessage: String? = null) {
         scope.launch {
-            teardownSessionInternal()
+            teardownSessionInternal(finalErrorMessage = finalErrorMessage)
         }
     }
 
@@ -2448,7 +2550,7 @@ class MisuSessionOrchestrator(
         driftController.reset()
     }
 
-    private suspend fun teardownSessionInternal() {
+    private suspend fun teardownSessionInternal(finalErrorMessage: String? = null) {
         cancelActiveSessionJobsAndClearSecrets()
 
         withContext(Dispatchers.Main) {
@@ -2477,7 +2579,8 @@ class MisuSessionOrchestrator(
                 wifiIpAddress = wifiHelper.resolveWifiInterfaceIpv4(),
                 manualLatencyOffsetMs = state.manualLatencyOffsetMs,
                 hardwareOutputLatencyMs = state.hardwareOutputLatencyMs,
-                batteryExemptionGranted = isIgnoringBatteryOptimizations()
+                batteryExemptionGranted = isIgnoringBatteryOptimizations(),
+                errorMessage = finalErrorMessage
             )
         }
     }
@@ -2505,13 +2608,19 @@ class MisuSessionOrchestrator(
  * - Handles AudioFocus, Headphone Unplug (setHandleAudioBecomingNoisy(true)), phone calls,
  *   and ForegroundServiceStartNotAllowedException on Android 14+.
  */
+@OptIn(UnstableApi::class)
 class MisuPlaybackService : MediaSessionService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var sessionPendingIntent: PendingIntent? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var isSessionActive: Boolean = false
+    @Volatile
+    private var isForegroundActive: Boolean = false
 
     lateinit var orchestrator: MisuSessionOrchestrator
         private set
@@ -2542,6 +2651,7 @@ class MisuPlaybackService : MediaSessionService() {
         val player = ExoPlayer.Builder(this)
             .setAudioAttributes(audioAttrs, true) // true = automatic AudioFocus & phone call duck/pause handling
             .setHandleAudioBecomingNoisy(true) // true = automatic pause on headphone unplug
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
         exoPlayer = player
@@ -2549,13 +2659,12 @@ class MisuPlaybackService : MediaSessionService() {
         val pendingIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
-        mediaSession = MediaSession.Builder(this, player)
-            .setSessionActivity(pendingIntent)
-            .build()
+        sessionPendingIntent = pendingIntent
 
         orchestrator = MisuSessionOrchestrator(
             context = applicationContext,
@@ -2563,16 +2672,108 @@ class MisuPlaybackService : MediaSessionService() {
             exoPlayerProvider = { exoPlayer }
         )
         orchestrator.attachPlayerListener(player)
+
+        val sessionPlayer = object : ForwardingPlayer(player) {
+            override fun play() {
+                when (orchestrator.sessionState.value.role) {
+                    SessionRole.HOST -> orchestrator.hostPlaySynchronized(forceStartAnyway = true)
+                    SessionRole.CLIENT -> Unit // Clients follow Host timing
+                    SessionRole.NONE -> super.play()
+                }
+            }
+
+            override fun pause() {
+                when (orchestrator.sessionState.value.role) {
+                    SessionRole.HOST -> orchestrator.hostPauseSynchronized()
+                    SessionRole.CLIENT -> Unit
+                    SessionRole.NONE -> super.pause()
+                }
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                when (orchestrator.sessionState.value.role) {
+                    SessionRole.HOST -> {
+                        if (playWhenReady) {
+                            orchestrator.hostPlaySynchronized(forceStartAnyway = true)
+                        } else {
+                            orchestrator.hostPauseSynchronized()
+                        }
+                    }
+                    SessionRole.CLIENT -> Unit
+                    SessionRole.NONE -> super.setPlayWhenReady(playWhenReady)
+                }
+            }
+
+            override fun seekTo(positionMs: Long) {
+                when (orchestrator.sessionState.value.role) {
+                    SessionRole.HOST -> orchestrator.hostSeekSynchronized(positionMs)
+                    SessionRole.CLIENT -> Unit
+                    SessionRole.NONE -> super.seekTo(positionMs)
+                }
+            }
+
+            override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+                when (orchestrator.sessionState.value.role) {
+                    SessionRole.HOST -> orchestrator.hostSeekSynchronized(positionMs)
+                    SessionRole.CLIENT -> Unit
+                    SessionRole.NONE -> super.seekTo(mediaItemIndex, positionMs)
+                }
+            }
+
+            override fun seekToNext() {
+                when (orchestrator.sessionState.value.role) {
+                    SessionRole.HOST -> orchestrator.hostSkipNext()
+                    SessionRole.CLIENT -> Unit
+                    SessionRole.NONE -> super.seekToNext()
+                }
+            }
+
+            override fun seekToPrevious() {
+                when (orchestrator.sessionState.value.role) {
+                    SessionRole.HOST -> orchestrator.hostSkipPreviousOrRestart()
+                    SessionRole.CLIENT -> Unit
+                    SessionRole.NONE -> super.seekToPrevious()
+                }
+            }
+        }
+
+        mediaSession = MediaSession.Builder(this, sessionPlayer)
+            .setSessionActivity(pendingIntent)
+            .build()
+
         orchestrator.onSessionActiveChanged = { active ->
+            isSessionActive = active
             if (active) {
-                runCatching { startService(Intent(this, MisuPlaybackService::class.java)) }
                 acquireSessionLocks()
-                promoteToForegroundSafely()
+                if (!isForegroundActive) {
+                    promoteToForegroundSafely()
+                } else {
+                    updateForegroundNotification()
+                }
             } else {
                 releaseSessionLocks()
+                isForegroundActive = false
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             }
         }
+
+        serviceScope.launch {
+            orchestrator.sessionState
+                .map { state ->
+                    Triple(
+                        state.role,
+                        state.phase,
+                        "${state.currentTrack?.title.orEmpty()}|${state.connectedPeers.size}|${state.isPlaying}"
+                    )
+                }
+                .distinctUntilChanged()
+                .collect {
+                    if (isSessionActive && isForegroundActive) {
+                        updateForegroundNotification()
+                    }
+                }
+        }
+
         sharedOrchestratorFlow.value = orchestrator
     }
 
@@ -2580,7 +2781,43 @@ class MisuPlaybackService : MediaSessionService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (isSessionActive && !isForegroundActive) {
+            promoteToForegroundSafely()
+        }
         return START_NOT_STICKY
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        if (isSessionActive) {
+            if (!isForegroundActive) {
+                promoteToForegroundSafely()
+            } else {
+                updateForegroundNotification()
+            }
+            return
+        }
+        super.onUpdateNotification(session, startInForegroundRequired)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val state = if (::orchestrator.isInitialized) orchestrator.sessionState.value else null
+        val activelyPlaying = exoPlayer?.playWhenReady == true || state?.isPlaying == true
+        if (!isSessionActive || !activelyPlaying) {
+            if (::orchestrator.isInitialized && isSessionActive) {
+                isSessionActive = false
+                isForegroundActive = false
+                orchestrator.releaseOnDestroy()
+            }
+            releaseSessionLocks()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        } else {
+            super.onTaskRemoved(rootIntent)
+        }
+    }
+
+    fun getLockStatus(): Pair<Boolean, Boolean> {
+        return (wifiLock?.isHeld == true) to (wakeLock?.isHeld == true)
     }
 
     @Suppress("DEPRECATION")
@@ -2628,15 +2865,58 @@ class MisuPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun buildSessionNotification(): Notification {
+        val state = if (::orchestrator.isInitialized) orchestrator.sessionState.value else SessionState()
+        val trackTitle = state.currentTrack?.title
+        val title = when {
+            !trackTitle.isNullOrBlank() -> trackTitle
+            state.role == SessionRole.HOST -> "${getString(R.string.app_name)} • ${getString(R.string.host_title)}"
+            state.role == SessionRole.CLIENT -> "${getString(R.string.app_name)} • ${getString(R.string.join_title)}"
+            else -> getString(R.string.app_name)
+        }
+        val contentText = when {
+            state.role == SessionRole.HOST && state.isPlaying ->
+                "Playing in sync (${state.connectedPeers.size + 1} devices)"
+            state.role == SessionRole.HOST ->
+                "Hosting closed session (${state.connectedPeers.size} peers)"
+            state.role == SessionRole.CLIENT && state.isPlaying ->
+                "Synchronized playback active"
+            state.role == SessionRole.CLIENT ->
+                "Connected to Host (${state.phase.name})"
+            else -> getString(R.string.notification_channel_desc)
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_music)
+            .setContentTitle(title)
+            .setContentText(contentText)
+            .setContentIntent(sessionPendingIntent)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    private fun updateForegroundNotification() {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.notify(NOTIFICATION_ID, buildSessionNotification())
+        }.onFailure { e ->
+            MisuLogger.logError("FGS", "Failed to update notification: ${e.message}")
+        }
+    }
+
     private fun promoteToForegroundSafely() {
         try {
-            val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_notification_music)
-                .setContentTitle(getString(R.string.app_name))
-                .setContentText(getString(R.string.notification_channel_desc))
-                .setOngoing(true)
-                .build()
+            val serviceIntent = Intent(this, MisuPlaybackService::class.java)
+            runCatching { ContextCompat.startForegroundService(this, serviceIntent) }
+                .onFailure {
+                    runCatching { startService(serviceIntent) }
+                }
 
+            val notification = buildSessionNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -2646,7 +2926,9 @@ class MisuPlaybackService : MediaSessionService() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isForegroundActive = true
         } catch (e: Exception) {
+            isForegroundActive = false
             // Safely handles ForegroundServiceStartNotAllowedException on Android 14+ (§8)
             MisuLogger.logError("FGS", "Foreground start deferred: ${e.javaClass.simpleName}: ${e.message}")
         }
@@ -2666,6 +2948,8 @@ class MisuPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        isSessionActive = false
+        isForegroundActive = false
         releaseSessionLocks()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         if (::orchestrator.isInitialized) {

@@ -27,7 +27,6 @@ import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -47,6 +46,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +61,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.misu.model.ConnectedPeer
 import com.example.misu.model.PairingRequest
@@ -87,6 +90,7 @@ fun HostScreen(
     sessionState: SessionState,
     canStartPlayback: Boolean,
     onEnsureHostSessionStarted: () -> Unit,
+    onRefreshSystemStatus: () -> Unit = {},
     onPickSafAudioClick: () -> Unit,
     onRefreshQrAndPinClick: () -> Unit,
     onToggleJoinWindow: (Boolean) -> Unit,
@@ -100,6 +104,22 @@ fun HostScreen(
     LaunchedEffect(sessionState.role) {
         if (sessionState.role != SessionRole.HOST) {
             onEnsureHostSessionStarted()
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, sessionState.role) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRefreshSystemStatus()
+                if (sessionState.role != SessionRole.HOST) {
+                    onEnsureHostSessionStarted()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -254,31 +274,11 @@ fun HostScreen(
                 // Error Banner if Wi-Fi not connected or SAF read failed
                 val err = sessionState.errorMessage
                 if (!err.isNullOrBlank()) {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer
-                        ),
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.WarningAmber,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
+                    MisuErrorBanner(
+                        message = err,
+                        onRetry = if (sessionState.role != SessionRole.HOST) onEnsureHostSessionStarted else null,
+                        retryTestTag = "host_retry_button"
+                    )
                 }
 
                 // 1. Song Picker Card (System SAF File Picker)

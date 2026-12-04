@@ -94,8 +94,6 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startAndBindMediaSessionService() {
         runCatching {
-            val startIntent = Intent(appContext, MisuPlaybackService::class.java)
-            appContext.startService(startIntent)
             val bindIntent = Intent(appContext, MisuPlaybackService::class.java).apply {
                 action = MisuPlaybackService.ACTION_LOCAL_BIND
             }
@@ -212,9 +210,11 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshSystemStatus() {
         withOrchestrator {
+            val (wifiHeld, wakeHeld) = MisuPlaybackService.instance?.getLockStatus()
+                ?: (_sessionState.value.wifiLockHeld to _sessionState.value.wakeLockHeld)
             it.refreshSystemStatus(
-                wifiLockHeld = _sessionState.value.wifiLockHeld,
-                wakeLockHeld = _sessionState.value.wakeLockHeld
+                wifiLockHeld = wifiHeld,
+                wakeLockHeld = wakeHeld
             )
         }
     }

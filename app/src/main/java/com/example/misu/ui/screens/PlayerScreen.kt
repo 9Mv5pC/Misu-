@@ -361,6 +361,11 @@ private fun PlayerMainDeck(
         runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
     }
 
+    val err = sessionState.errorMessage
+    if (!err.isNullOrBlank()) {
+        MisuErrorBanner(message = err)
+    }
+
     // 1. Large Album Artwork (Real embedded picture or solid M3 icon fallback)
     Box(
         modifier = Modifier

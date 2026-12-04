@@ -123,6 +123,11 @@ fun HomeScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
+                val homeError = sessionState.errorMessage
+                if (!homeError.isNullOrBlank()) {
+                    MisuErrorBanner(message = homeError)
+                }
+
                 // If a real session is currently running, show a solid banner to jump back to Player
                 if (sessionState.role != SessionRole.NONE) {
                     Card(

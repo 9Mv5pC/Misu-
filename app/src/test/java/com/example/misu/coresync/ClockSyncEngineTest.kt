@@ -172,6 +172,13 @@ class ClockSyncEngineTest {
         assertTrue(sm.acceptMessage(sequenceNumber = 1L, sessionEpoch = 3, type = MessageType.PAUSE))
         // Epoch 2 is older than current epoch 3 and must be rejected
         assertFalse(sm.acceptMessage(sequenceNumber = 2L, sessionEpoch = 2, type = MessageType.PLAY))
+
+        // Late-joiner READY -> PAUSED -> PLAYING transitions must succeed
+        val lateJoinSm = MisuProtocolStateMachine(ProtocolPhase.READY)
+        assertTrue(lateJoinSm.transitionTo(ProtocolPhase.PAUSED))
+        assertEquals(ProtocolPhase.PAUSED, lateJoinSm.currentPhase)
+        assertTrue(lateJoinSm.acceptMessage(sequenceNumber = 1L, sessionEpoch = 1, type = MessageType.PLAY))
+        assertEquals(ProtocolPhase.PLAYING, lateJoinSm.currentPhase)
     }
 
     @Test

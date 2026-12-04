@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -61,6 +62,7 @@ import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlin.math.abs
 
 /**
@@ -120,7 +122,8 @@ class BtControlTransport(private val context: Context) : Transport {
 class WifiTransport(
     private val securityManager: ClosedSessionSecurityManager,
     private val trackRepository: AudioTrackRepository,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val wifiNetworkProvider: () -> Network? = { null }
 ) : Transport {
 
     override val kind: TransportKind = TransportKind.WIFI
@@ -281,10 +284,16 @@ class WifiTransport(
                             socket.close()
                             return
                         }
-                        if (hostPeerSockets.containsKey(senderId)) {
-                            MisuLogger.logSecurity(false, "SOCKET_AUTH", "Rejected duplicate pairing socket for active device $senderId")
-                            socket.close()
-                            return
+                        val existingSock = hostPeerSockets[senderId]
+                        if (existingSock != null && !existingSock.isClosed) {
+                            if (securityManager.isDeviceAllowlisted(senderId)) {
+                                MisuLogger.logSecurity(false, "SOCKET_AUTH", "Rejected duplicate pairing socket for active device $senderId")
+                                socket.close()
+                                return
+                            }
+                            runCatching { existingSock.close() }
+                            hostPeerSockets.remove(senderId, existingSock)
+                            hostPeerOutputs.remove(senderId)
                         }
                         // Allow up to 60s for Host user to compare 4-digit SAS and tap Approve
                         socket.soTimeout = PAIRING_SO_TIMEOUT_MS
@@ -487,6 +496,34 @@ class WifiTransport(
         return connectSocketInternal(hostIp = hostIp, port = port, sslContext = sslContext)
     }
 
+    private fun createAndConnectSslSocket(
+        hostIp: String,
+        port: Int,
+        sslContext: SSLContext
+    ): SSLSocket {
+        val wifiNet = wifiNetworkProvider()
+        if (wifiNet != null) {
+            val plainSocket = wifiNet.socketFactory.createSocket()
+            var connectedViaWifiNet = false
+            try {
+                plainSocket.connect(InetSocketAddress(hostIp, port), 3_000)
+                connectedViaWifiNet = true
+                return (sslContext.socketFactory as SSLSocketFactory)
+                    .createSocket(plainSocket, hostIp, port, true) as SSLSocket
+            } catch (e: Exception) {
+                if (!connectedViaWifiNet) {
+                    runCatching { plainSocket.close() }
+                    MisuLogger.logInfo("WIFI_SOCKET", "Wi-Fi Network socket connect failed (${e.message}), retrying default route")
+                } else {
+                    throw e
+                }
+            }
+        }
+        return (sslContext.socketFactory.createSocket() as SSLSocket).also { s ->
+            s.connect(InetSocketAddress(hostIp, port), 3_000)
+        }
+    }
+
     private suspend fun connectSocketInternal(
         hostIp: String,
         port: Int,
@@ -494,8 +531,7 @@ class WifiTransport(
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             disconnectClientSocket()
-            val socket = sslContext.socketFactory.createSocket() as SSLSocket
-            socket.connect(InetSocketAddress(hostIp, port), 3_000)
+            val socket = createAndConnectSslSocket(hostIp, port, sslContext)
             socket.soTimeout = 3_000
             val supportedTLS13 = socket.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }
             if (supportedTLS13.isNotEmpty()) {
@@ -625,10 +661,13 @@ class WifiTransport(
                     actualHash.toByteArray(Charsets.UTF_8)
                 )
             }
-            val okHttpClient = sharedBaseOkHttpClient.newBuilder()
+            val okHttpBuilder = sharedBaseOkHttpClient.newBuilder()
                 .sslSocketFactory(sslContext.socketFactory, trustManager)
                 .hostnameVerifier(pinnedHostnameVerifier)
-                .build()
+            wifiNetworkProvider()?.let { wifiNet ->
+                okHttpBuilder.socketFactory(wifiNet.socketFactory)
+            }
+            val okHttpClient = okHttpBuilder.build()
 
             val url = "https://$hostIp:$port/file?deviceId=$deviceId&fileId=$fileId&token=$token"
             val reqBuilder = Request.Builder().url(url)
@@ -738,35 +777,46 @@ class WifiNetworkHelper(private val context: Context) {
      *    are never picked when Wi-Fi is off.
      * 3. Falls back to WifiManager.connectionInfo.ipAddress on older Android versions when connected to Wi-Fi.
      */
+    /**
+     * Returns the active non-VPN, non-cellular Wi-Fi [Network] from [ConnectivityManager],
+     * allowing sockets to bind strictly to Wi-Fi even when Wi-Fi has no internet (unvalidated)
+     * and cellular mobile data is enabled.
+     */
+    fun findWifiNetwork(): Network? {
+        return runCatching {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching null
+            @Suppress("DEPRECATION")
+            val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+            val candidateNetworks = buildList {
+                cm.activeNetwork?.let { add(it) }
+                addAll(networks)
+            }.distinct()
+
+            candidateNetworks.firstOrNull { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@firstOrNull false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            }
+        }.getOrNull()
+    }
+
     fun resolveWifiInterfaceIpv4(): String? {
         return try {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            if (cm != null) {
-                @Suppress("DEPRECATION")
-                val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
-                val candidateNetworks = buildList {
-                    cm.activeNetwork?.let { add(it) }
-                    addAll(networks)
-                }.distinct()
-
-                for (network in candidateNetworks) {
-                    val caps = cm.getNetworkCapabilities(network) ?: continue
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                    ) {
-                        val linkProps = cm.getLinkProperties(network) ?: continue
-                        val ipv4 = linkProps.linkAddresses
-                            .mapNotNull { it.address as? Inet4Address }
-                            .firstOrNull { addr ->
-                                !addr.isLoopbackAddress &&
-                                    !addr.isLinkLocalAddress &&
-                                    addr.hostAddress != "0.0.0.0"
-                            }?.hostAddress
-                        if (!ipv4.isNullOrBlank()) {
-                            return ipv4
-                        }
-                    }
+            val wifiNetwork = findWifiNetwork()
+            if (cm != null && wifiNetwork != null) {
+                val linkProps = cm.getLinkProperties(wifiNetwork)
+                val ipv4 = linkProps?.linkAddresses
+                    ?.mapNotNull { it.address as? Inet4Address }
+                    ?.firstOrNull { addr ->
+                        !addr.isLoopbackAddress &&
+                            !addr.isLinkLocalAddress &&
+                            addr.hostAddress != "0.0.0.0"
+                    }?.hostAddress
+                if (!ipv4.isNullOrBlank()) {
+                    return ipv4
                 }
             }
 
@@ -1014,7 +1064,9 @@ class WifiNetworkHelper(private val context: Context) {
      */
     fun probeTcpReachability(hostIp: String, port: Int, timeoutMs: Int = 2_000): Boolean {
         return try {
-            Socket().use { s ->
+            val wifiNet = findWifiNetwork()
+            val socket = runCatching { wifiNet?.socketFactory?.createSocket() }.getOrNull() ?: Socket()
+            socket.use { s ->
                 s.connect(InetSocketAddress(hostIp, port), timeoutMs)
                 true
             }

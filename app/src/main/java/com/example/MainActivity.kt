@@ -163,7 +163,8 @@ fun MisuPlayerApp(
         ) {
             val navController = rememberNavController()
 
-            // Automatically navigate client to Player when PLAYING or READY
+            // Automatically navigate client to Player when PLAYING or READY,
+            // or back to Home if kicked/session ended while on Player
             LaunchedEffect(sessionState.role, sessionState.phase, sessionState.clientJoinStep) {
                 val currentRoute = navController.currentDestination?.route
                 if (sessionState.role == SessionRole.CLIENT &&
@@ -176,6 +177,8 @@ fun MisuPlayerApp(
                         popUpTo(MisuRoutes.HOME)
                         launchSingleTop = true
                     }
+                } else if (sessionState.role == SessionRole.NONE && currentRoute == MisuRoutes.PLAYER) {
+                    navController.popBackStack(MisuRoutes.HOME, inclusive = false)
                 }
             }
 
@@ -212,6 +215,7 @@ fun MisuPlayerApp(
                             forceStartAnyway = sessionState.readyWaitTimedOut
                         ),
                         onEnsureHostSessionStarted = misuViewModel::startHostSession,
+                        onRefreshSystemStatus = misuViewModel::refreshSystemStatus,
                         onPickSafAudioClick = {
                             safAudioPickerLauncher.launch(arrayOf("audio/*"))
                         },
