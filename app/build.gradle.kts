@@ -28,7 +28,7 @@ android {
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
-        getByName("debug") {
+        create("debugConfig") {
             val debugKs = rootProject.file("debug.keystore")
             if (debugKs.exists()) {
                 storeFile = debugKs
