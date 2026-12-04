@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 
 plugins {
@@ -26,11 +29,22 @@ android {
   // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      val propsFile = rootProject.file("keystore.properties")
+      if (propsFile.exists()) {
+        val props = Properties().apply { FileInputStream(propsFile).use { load(it) } }
+        props.getProperty("storeFile")?.takeIf { it.isNotBlank() }?.let {
+          storeFile = rootProject.file(it.trim())
+        }
+        storePassword = props.getProperty("storePassword")
+        keyAlias = props.getProperty("keyAlias")?.trim()
+        keyPassword = props.getProperty("keyPassword")
+      } else {
+        val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+        storeFile = file(keystorePath)
+        storePassword = System.getenv("STORE_PASSWORD")
+        keyAlias = "upload"
+        keyPassword = System.getenv("KEY_PASSWORD")
+      }
       enableV1Signing = true
       enableV2Signing = true
       enableV3Signing = true
