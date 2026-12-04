@@ -263,6 +263,10 @@ class MisuSessionOrchestrator(
                 return@launch
             }
 
+            withContext(Dispatchers.Default) {
+                securityManager.prepareHostTlsCertificate(wifiIp)
+            }
+
             val portResult = wifiTransport.startHostServer(wifiIp)
             if (portResult.isFailure) {
                 val err = portResult.exceptionOrNull()?.message ?: "Failed to bind Wi-Fi TLS server"

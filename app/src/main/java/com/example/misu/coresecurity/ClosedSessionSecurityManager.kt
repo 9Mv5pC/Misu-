@@ -160,6 +160,14 @@ class ClosedSessionSecurityManager(
     }
 
     /**
+     * Generates a fresh ephemeral self-signed TLS certificate for [hostIp] before starting the Host server.
+     */
+    @Synchronized
+    fun prepareHostTlsCertificate(hostIp: String) {
+        generateEphemeralSelfSignedTlsCertificate(hostIp = hostIp)
+    }
+
+    /**
      * Builds the Host's SSLContext using the ephemeral self-signed X.509 certificate.
      */
     @Synchronized
@@ -319,7 +327,7 @@ class ClosedSessionSecurityManager(
         sessionId: String,
         qrTtlMs: Long = 3 * 60 * 1000L
     ): Pair<QrPairingPayload, String> {
-        generateEphemeralSelfSignedTlsCertificate(hostIp = hostWifiIp)
+        ensureTlsCertificateInitialized()
         secureRandom.nextBytes(sessionSecret128)
         secureRandom.nextBytes(hkdfSalt)
         secureRandom.nextBytes(srpSalt)

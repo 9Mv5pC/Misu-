@@ -243,6 +243,30 @@ class TlsPinningTest {
         assertFalse(hostSec.verifyAllowlistedPeerSignature("dev-unknown", challenge, sig))
     }
 
+    @Test
+    fun `prepareHostTlsCertificate keeps tlsCertSha256 identical across createHostSslContext and initializeNewHostSession`() {
+        val security = ClosedSessionSecurityManager()
+        security.prepareHostTlsCertificate("192.168.1.50")
+        val preparedSha256 = security.tlsCertSha256
+        assertEquals(64, preparedSha256.length)
+
+        val hostSsl = security.createHostSslContext()
+        assertEquals(preparedSha256, security.tlsCertSha256)
+
+        val (qr, _) = security.initializeNewHostSession(
+            hostWifiIp = "192.168.1.50",
+            port = 45124,
+            sessionId = "ses-prepared-cert"
+        )
+        assertEquals(preparedSha256, security.tlsCertSha256)
+        assertEquals(preparedSha256, qr.certSha256)
+
+        // Verify the certificate presented by the server SSLContext matches the QR pin
+        val servedCert = retrieveServerCertificate(hostSsl)
+        val (_, pinnedTm) = ClosedSessionSecurityManager().createClientPinnedSslPair(qr.certSha256)
+        pinnedTm.checkServerTrusted(arrayOf(servedCert), "ECDHE_ECDSA")
+    }
+
     private fun retrieveServerCertificate(sslContext: SSLContext): X509Certificate {
         val server = sslContext.serverSocketFactory.createServerSocket(
             0,
