@@ -22,11 +22,13 @@ import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -57,6 +59,7 @@ fun HomeScreen(
     onHostSessionClick: () -> Unit,
     onJoinSessionClick: () -> Unit,
     onOpenActivePlayerClick: () -> Unit,
+    onCancelReconnectClick: () -> Unit = {},
     onOpenSettingsClick: () -> Unit,
     onOpenDebugSecretClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -128,8 +131,53 @@ fun HomeScreen(
                     MisuErrorBanner(message = homeError)
                 }
 
-                // If a real session is currently running, show a solid banner to jump back to Player
-                if (sessionState.role != SessionRole.NONE) {
+                // Auto-resume banner on app reopen when encrypted session resume info exists
+                if (sessionState.isReconnecting) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                        ),
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_reconnecting_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(24.dp),
+                                strokeWidth = 2.5.dp
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(
+                                        id = R.string.home_reconnecting_to_host,
+                                        sessionState.reconnectingHostName.ifBlank { "Host" }
+                                    ),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    text = stringResource(id = R.string.home_reconnecting_desc),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onCancelReconnectClick,
+                                modifier = Modifier.testTag("home_cancel_reconnect_button")
+                            ) {
+                                Text(text = stringResource(id = R.string.common_cancel))
+                            }
+                        }
+                    }
+                } else if (sessionState.role != SessionRole.NONE) {
+                    // If a real session is currently running, show a solid banner to jump back to Player
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer

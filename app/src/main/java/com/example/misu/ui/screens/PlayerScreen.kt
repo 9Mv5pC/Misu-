@@ -29,6 +29,8 @@ import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Sync
@@ -38,7 +40,9 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -66,6 +70,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.misu.model.RepeatMode
 import com.example.misu.model.SessionRole
 import com.example.misu.model.SessionState
 import java.util.Locale
@@ -92,6 +97,8 @@ fun PlayerScreen(
     onSeek: (Long) -> Unit,
     onPreviousClick: () -> Unit,
     onNextClick: () -> Unit,
+    onCycleRepeatMode: () -> Unit = {},
+    onSyncClick: () -> Unit = {},
     onVolumeChange: (Float) -> Unit,
     onEndOrLeaveSession: () -> Unit,
     onNavigateBack: () -> Unit,
@@ -268,6 +275,8 @@ fun PlayerScreen(
                             onSeek = onSeek,
                             onPreviousClick = onPreviousClick,
                             onNextClick = onNextClick,
+                            onCycleRepeatMode = onCycleRepeatMode,
+                            onSyncClick = onSyncClick,
                             onVolumeChange = onVolumeChange
                         )
                     }
@@ -333,6 +342,8 @@ fun PlayerScreen(
                             onSeek = onSeek,
                             onPreviousClick = onPreviousClick,
                             onNextClick = onNextClick,
+                            onCycleRepeatMode = onCycleRepeatMode,
+                            onSyncClick = onSyncClick,
                             onVolumeChange = onVolumeChange
                         )
                     }
@@ -353,12 +364,47 @@ private fun PlayerMainDeck(
     onSeek: (Long) -> Unit,
     onPreviousClick: () -> Unit,
     onNextClick: () -> Unit,
+    onCycleRepeatMode: () -> Unit,
+    onSyncClick: () -> Unit,
     onVolumeChange: (Float) -> Unit
 ) {
     val track = sessionState.currentTrack
     val embeddedBitmap = remember(track?.fileId, track?.sha256) {
         val bytes = track?.embeddedArtworkBytes ?: return@remember null
         runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+    }
+
+    if (sessionState.isReconnecting) {
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.tertiaryContainer
+            ),
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("player_reconnecting_banner")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp
+                )
+                Text(
+                    text = stringResource(
+                        id = R.string.player_reconnecting_banner,
+                        sessionState.reconnectingHostName.ifBlank { "Host" }
+                    ),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+            }
+        }
     }
 
     val err = sessionState.errorMessage
@@ -570,6 +616,109 @@ private fun PlayerMainDeck(
         }
     }
 
+    // 5b. Repeat Mode & Manual Clock/Position Sync Controls
+    val repeatLabel = when (sessionState.repeatMode) {
+        RepeatMode.OFF -> stringResource(id = R.string.player_repeat_off)
+        RepeatMode.REPEAT_ONE -> stringResource(id = R.string.player_repeat_one)
+        RepeatMode.REPEAT_ALL -> stringResource(id = R.string.player_repeat_all)
+    }
+    val repeatIcon = if (sessionState.repeatMode == RepeatMode.REPEAT_ONE) {
+        Icons.Default.RepeatOne
+    } else {
+        Icons.Default.Repeat
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (!isClient && sessionState.repeatMode != RepeatMode.OFF) {
+            FilledTonalButton(
+                onClick = onCycleRepeatMode,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("player_repeat_button")
+            ) {
+                Icon(
+                    imageVector = repeatIcon,
+                    contentDescription = repeatLabel,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = repeatLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        } else {
+            OutlinedButton(
+                onClick = onCycleRepeatMode,
+                enabled = !isClient,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("player_repeat_button")
+            ) {
+                Icon(
+                    imageVector = repeatIcon,
+                    contentDescription = repeatLabel,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = repeatLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        FilledTonalButton(
+            onClick = onSyncClick,
+            enabled = !sessionState.isSyncingClock,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("player_sync_button")
+        ) {
+            if (sessionState.isSyncingClock) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.Sync,
+                    contentDescription = stringResource(id = R.string.player_sync_button),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (sessionState.isSyncingClock) {
+                    stringResource(id = R.string.player_syncing_button)
+                } else {
+                    stringResource(id = R.string.player_sync_button)
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+
+    sessionState.lastManualSyncErrorMs?.let { syncErrMs ->
+        Text(
+            text = stringResource(
+                id = R.string.player_sync_result,
+                syncErrMs,
+                sessionState.lastManualSyncRttMs ?: sessionState.minRttMs
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.testTag("player_sync_result_text")
+        )
+    }
+
     // Client disabled explanation banner
     if (isClient) {
         Card(
@@ -588,7 +737,9 @@ private fun PlayerMainDeck(
         }
     }
 
-    // 6. Real Hardware Volume Slider
+    // 6. Real Hardware Volume Slider (Host controlled when Client is in session)
+    val displayedVolume = if (isClient) sessionState.syncedVolumeFraction else volumeFraction
+    val volumePct = (displayedVolume * 100f).roundToInt().coerceIn(0, 100)
     Card(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant
@@ -596,25 +747,43 @@ private fun PlayerMainDeck(
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                contentDescription = stringResource(id = R.string.player_volume_label)
-            )
-            Slider(
-                value = volumeFraction,
-                onValueChange = onVolumeChange,
-                valueRange = 0f..1f,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("player_volume_slider")
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = stringResource(id = R.string.player_volume_label)
+                )
+                Slider(
+                    value = displayedVolume,
+                    onValueChange = onVolumeChange,
+                    enabled = !isClient,
+                    valueRange = 0f..1f,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("player_volume_slider")
+                )
+                Text(
+                    text = stringResource(id = R.string.player_volume_percent, volumePct),
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+            if (isClient) {
+                Text(
+                    text = stringResource(id = R.string.player_volume_host_controlled, volumePct),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("player_volume_host_label")
+                )
+            }
         }
     }
 }

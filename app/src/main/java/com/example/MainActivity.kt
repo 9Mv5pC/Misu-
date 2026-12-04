@@ -165,11 +165,13 @@ fun MisuPlayerApp(
 
             // Automatically navigate client to Player when PLAYING or READY,
             // or back to Home if kicked/session ended while on Player
-            LaunchedEffect(sessionState.role, sessionState.phase, sessionState.clientJoinStep) {
+            LaunchedEffect(sessionState.role, sessionState.phase, sessionState.clientJoinStep, sessionState.isReconnecting) {
                 val currentRoute = navController.currentDestination?.route
                 if (sessionState.role == SessionRole.CLIENT &&
+                    !sessionState.isReconnecting &&
                     (sessionState.phase == ProtocolPhase.PLAYING ||
                         sessionState.phase == ProtocolPhase.READY ||
+                        sessionState.phase == ProtocolPhase.PAUSED ||
                         sessionState.clientJoinStep == ClientJoinStep.READY) &&
                     currentRoute == MisuRoutes.JOIN
                 ) {
@@ -179,6 +181,19 @@ fun MisuPlayerApp(
                     }
                 } else if (sessionState.role == SessionRole.NONE && currentRoute == MisuRoutes.PLAYER) {
                     navController.popBackStack(MisuRoutes.HOME, inclusive = false)
+                }
+            }
+
+            // Navigate straight to PlayerScreen when automatic PAIR_RESUME succeeds on app open
+            LaunchedEffect(sessionState.resumeNavigateToPlayerTick) {
+                if (sessionState.resumeNavigateToPlayerTick > 0L && sessionState.role == SessionRole.CLIENT) {
+                    val currentRoute = navController.currentDestination?.route
+                    if (currentRoute != MisuRoutes.PLAYER) {
+                        navController.navigate(MisuRoutes.PLAYER) {
+                            popUpTo(MisuRoutes.HOME)
+                            launchSingleTop = true
+                        }
+                    }
                 }
             }
 
@@ -198,6 +213,7 @@ fun MisuPlayerApp(
                         onOpenActivePlayerClick = {
                             navController.navigate(MisuRoutes.PLAYER)
                         },
+                        onCancelReconnectClick = misuViewModel::endOrLeaveSession,
                         onOpenSettingsClick = {
                             misuViewModel.refreshSystemStatus()
                             navController.navigate(MisuRoutes.SETTINGS)
@@ -267,6 +283,8 @@ fun MisuPlayerApp(
                         onSeek = misuViewModel::hostSeekSynchronized,
                         onPreviousClick = misuViewModel::hostSkipPrevious,
                         onNextClick = misuViewModel::hostSkipNext,
+                        onCycleRepeatMode = misuViewModel::hostCycleRepeatMode,
+                        onSyncClick = misuViewModel::triggerManualSync,
                         onVolumeChange = misuViewModel::setDeviceVolumeFraction,
                         onEndOrLeaveSession = {
                             misuViewModel.endOrLeaveSession()
@@ -300,7 +318,7 @@ fun MisuPlayerApp(
                     DebugScreen(
                         sessionState = sessionState,
                         logEntries = logEntries,
-                        onTriggerClockSync = misuViewModel::runClientClockSyncBurst,
+                        onTriggerClockSync = misuViewModel::triggerManualSync,
                         onClearLogs = misuViewModel::clearDebugLogs,
                         onNavigateBack = {
                             navController.popBackStack()

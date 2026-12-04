@@ -11,6 +11,8 @@
     <string name="home_join_desc">Scan the host QR code or enter the 6-digit PIN to download and play in sync</string>
     <string name="home_active_session_banner">Active Session (%1$s)</string>
     <string name="home_open_player">Open Player</string>
+    <string name="home_reconnecting_to_host">Reconnecting to %1$s</string>
+    <string name="home_reconnecting_desc">Restoring encrypted closed session automatically...</string>
     <string name="home_debug_hint_toast">Tap %1$d more times to open Debug</string>
 
     <!-- Host Screen -->
@@ -73,6 +75,15 @@
     <string name="player_devices_chip">%1$d Devices</string>
     <string name="player_client_disabled_notice">Playback controls are managed by the Host so all phones remain synchronized.</string>
     <string name="player_volume_label">Device Volume</string>
+    <string name="player_volume_host_controlled">Volume controlled by Host (%1$d%%)</string>
+    <string name="player_volume_percent">%1$d%%</string>
+    <string name="player_repeat_off">Repeat: Off</string>
+    <string name="player_repeat_one">Repeat: One</string>
+    <string name="player_repeat_all">Repeat: All</string>
+    <string name="player_sync_button">Sync</string>
+    <string name="player_syncing_button">Syncing...</string>
+    <string name="player_sync_result">Sync error: %1$+.1f ms (RTT %2$.1f ms)</string>
+    <string name="player_reconnecting_banner">Reconnecting to %1$s...</string>
     <string name="player_end_session">End Session</string>
     <string name="player_leave_session">Leave Session</string>
     <string name="player_end_confirm_title">End Closed Session?</string>

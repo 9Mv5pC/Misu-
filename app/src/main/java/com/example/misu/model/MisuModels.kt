@@ -129,10 +129,17 @@ enum class SessionRole {
     CLIENT
 }
 
+enum class RepeatMode {
+    OFF,
+    REPEAT_ONE,
+    REPEAT_ALL
+}
+
 /**
  * Protocol Message Types:
  * HELLO, PAIR_*, LOAD, READY, PLAY, PAUSE, SEEK, SYNC_PING, SYNC_PONG,
- * POSITION, STATE_SNAPSHOT, HEARTBEAT, KICK, KEY_ROTATE, ERROR
+ * POSITION, STATE_SNAPSHOT, HEARTBEAT, KICK, KEY_ROTATE, REPEAT_MODE,
+ * PEER_LIST, VOLUME_SYNC, SYNC_TRIGGER, SYNC_POSITION_REQ, SESSION_ENDED, ERROR
  */
 enum class MessageType {
     HELLO,
@@ -152,11 +159,17 @@ enum class MessageType {
     SEEK,
     SYNC_PING,
     SYNC_PONG,
+    SYNC_TRIGGER,
+    SYNC_POSITION_REQ,
     POSITION,
     STATE_SNAPSHOT,
+    REPEAT_MODE,
+    PEER_LIST,
+    VOLUME_SYNC,
     HEARTBEAT,
     KICK,
     KEY_ROTATE,
+    SESSION_ENDED,
     ERROR
 }
 
@@ -375,8 +388,72 @@ data class DiscoveredHost(
     val rotatingNsdId: String,
     val hostIp: String,
     val port: Int,
-    val reachable: Boolean = true
+    val reachable: Boolean = true,
+    val sessionTag: String = ""
 )
+
+/**
+ * Persisted client resume metadata encrypted at rest via Android Keystore AES-256-GCM.
+ */
+@Immutable
+data class SavedClientSession(
+    val hostSessionId: String,
+    val hostDeviceId: String,
+    val hostDeviceName: String,
+    val hostIp: String,
+    val hostPort: Int,
+    val certSha256: String,
+    val deviceId: String,
+    val deviceName: String,
+    val resumeKeyHex: String,
+    val epoch: Int,
+    val savedAtEpochMs: Long
+) {
+    fun toJsonString(): String {
+        return MisuJsonCodec.encodeStringMap(
+            listOf(
+                "hostSessionId" to hostSessionId,
+                "hostDeviceId" to hostDeviceId,
+                "hostDeviceName" to hostDeviceName,
+                "hostIp" to hostIp,
+                "hostPort" to hostPort,
+                "certSha256" to certSha256,
+                "deviceId" to deviceId,
+                "deviceName" to deviceName,
+                "resumeKeyHex" to resumeKeyHex,
+                "epoch" to epoch,
+                "savedAtEpochMs" to savedAtEpochMs
+            )
+        )
+    }
+
+    companion object {
+        fun fromJsonString(raw: String): Result<SavedClientSession> = runCatching {
+            val map = MisuJsonCodec.decodeFlatObject(raw)
+            val hostSessionId = map.getValue("hostSessionId").trim()
+            val hostIp = map.getValue("hostIp").trim()
+            val hostPort = map.getValue("hostPort").toInt()
+            val certSha256 = map.getValue("certSha256").trim()
+            val deviceId = map.getValue("deviceId").trim()
+            val resumeKeyHex = map.getValue("resumeKeyHex").trim()
+            require(hostSessionId.isNotEmpty() && hostIp.isNotEmpty() && hostPort in 1..65535)
+            require(certSha256.length == 64 && deviceId.isNotEmpty() && resumeKeyHex.isNotEmpty())
+            SavedClientSession(
+                hostSessionId = hostSessionId,
+                hostDeviceId = map["hostDeviceId"].orEmpty().trim(),
+                hostDeviceName = map["hostDeviceName"].orEmpty().ifBlank { "Misu Host" },
+                hostIp = hostIp,
+                hostPort = hostPort,
+                certSha256 = certSha256,
+                deviceId = deviceId,
+                deviceName = map["deviceName"].orEmpty(),
+                resumeKeyHex = resumeKeyHex,
+                epoch = map["epoch"]?.toIntOrNull()?.coerceAtLeast(1) ?: 1,
+                savedAtEpochMs = map["savedAtEpochMs"]?.toLongOrNull() ?: 0L
+            )
+        }
+    }
+}
 
 /**
  * Single Source of Truth held inside MisuPlaybackService.
@@ -388,6 +465,8 @@ data class SessionState(
     val role: SessionRole = SessionRole.NONE,
     val localDeviceId: String = "",
     val localDeviceName: String = "",
+    val connectedHostDeviceId: String = "",
+    val connectedHostDeviceName: String = "",
     val wifiIpAddress: String? = null,
     val boundPort: Int = 0,
     val rotatingNsdId: String = "",
@@ -405,16 +484,22 @@ data class SessionState(
     val currentTrack: TrackMetadata? = null,
     val trackQueue: List<TrackMetadata> = emptyList(),
     val currentQueueIndex: Int = 0,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
     val isPlaying: Boolean = false,
     val playbackPositionMs: Long = 0L,
     val trackDurationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
+    val syncedVolumeFraction: Float = 0.7f,
     val manualLatencyOffsetMs: Int = 0,
     val hardwareOutputLatencyMs: Int = 0,
     val clockOffsetMs: Double = 0.0,
     val minRttMs: Double = 0.0,
     val pingSampleCount: Int = 0,
     val syncErrorMs: Double = 0.0,
+    val isSyncingClock: Boolean = false,
+    val manualSyncCompletedCount: Int = 0,
+    val lastManualSyncErrorMs: Double? = null,
+    val lastManualSyncRttMs: Double? = null,
     val pendingApprovals: List<PairingRequest> = emptyList(),
     val connectedPeers: List<ConnectedPeer> = emptyList(),
     val discoveredHosts: List<DiscoveredHost> = emptyList(),
@@ -425,6 +510,9 @@ data class SessionState(
     val clientDownloadedBytes: Long = 0L,
     val clientTotalBytes: Long = 0L,
     val readyWaitTimedOut: Boolean = false,
+    val isReconnecting: Boolean = false,
+    val reconnectingHostName: String = "",
+    val resumeNavigateToPlayerTick: Long = 0L,
     val wifiLockHeld: Boolean = false,
     val wakeLockHeld: Boolean = false,
     val batteryExemptionGranted: Boolean = false,

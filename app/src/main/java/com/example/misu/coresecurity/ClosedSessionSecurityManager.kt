@@ -44,6 +44,7 @@ import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import kotlin.math.abs
 
 /**
  * Closed-Session Security Engine (§7) using vetted libraries (Google Tink + BouncyCastle + Android Keystore):
@@ -62,7 +63,8 @@ import javax.net.ssl.X509TrustManager
  * 8. Per-IP handshake rate limiter (5/min/IP).
  */
 class ClosedSessionSecurityManager(
-    private val clockEpochMsProvider: () -> Long = { System.currentTimeMillis() }
+    private val clockEpochMsProvider: () -> Long = { System.currentTimeMillis() },
+    private val deviceIdentityKeyPairOverride: KeyPair? = null
 ) {
     private val secureRandom = SecureRandom()
     private val srpGroup: SRP6GroupParameters = SRP6StandardGroups.rfc5054_2048
@@ -71,6 +73,7 @@ class ClosedSessionSecurityManager(
     private var currentSessionKey256 = ByteArray(32)
     private var hkdfSalt = ByteArray(16)
     private var currentEpoch: Int = 1
+    private var activeSessionId: String = ""
     private var lastKeyRotationMs: Long = clockEpochMsProvider()
 
     private var activeQrPayload: QrPairingPayload? = null
@@ -91,6 +94,9 @@ class ClosedSessionSecurityManager(
 
     // Anti-replay counter tracking per sender in current epoch
     private val peerSequenceCounters = HashMap<String, Long>()
+    // Anti-replay tracking for PAIR_RESUME proofs (deviceId -> (nonceHex -> timestampMs))
+    private val usedResumeNonces = HashMap<String, HashMap<String, Long>>()
+    private val lastResumeEpochByDevice = HashMap<String, Int>()
 
     // Rate limiting: max 5 handshakes / min / IP
     private val ipHandshakeHistory = HashMap<String, MutableList<Long>>()
@@ -102,7 +108,9 @@ class ClosedSessionSecurityManager(
         private set
 
     // Device identity key pair (Android Keystore hardware-backed when available)
-    private val deviceIdentityKeyPair: KeyPair by lazy { loadOrCreateDeviceIdentityKeyPair() }
+    private val deviceIdentityKeyPair: KeyPair by lazy {
+        deviceIdentityKeyPairOverride ?: loadOrCreateDeviceIdentityKeyPair()
+    }
     val localPublicKeyHex: String by lazy { deviceIdentityKeyPair.public.encoded.toHex() }
 
     init {
@@ -332,11 +340,14 @@ class ClosedSessionSecurityManager(
         secureRandom.nextBytes(hkdfSalt)
         secureRandom.nextBytes(srpSalt)
         currentEpoch = 1
+        activeSessionId = sessionId
         failedPinAttempts = 0
         isPinVoided = false
         allowlistedPublicKeys.clear()
         bannedDeviceIds.clear()
         peerSequenceCounters.clear()
+        usedResumeNonces.clear()
+        lastResumeEpochByDevice.clear()
         pendingQrChallenges.clear()
         activeSrpServers.clear()
         activeSrpServerPublicB.clear()
@@ -726,6 +737,74 @@ class ClosedSessionSecurityManager(
     }
 
     /**
+     * Verifies and consumes a signed PAIR_RESUME proof from an allowlisted device.
+     * Enforces: non-banned, allowlisted, exact active sessionId, ±60s timestamp window,
+     * valid monotonic epoch (1..currentEpoch and >= previous resume epoch for this device),
+     * single-use nonce anti-replay, and ECDSA P-256 signature verification.
+     * On success, resets the peer's AEAD sequence counter so a restarted client app can resume cleanly.
+     */
+    @Synchronized
+    fun verifyAndConsumeResumeProof(
+        deviceId: String,
+        sessionId: String,
+        msgEpoch: Int,
+        timestampMs: Long,
+        nonceHex: String,
+        signatureHex: String
+    ): Result<Unit> {
+        if (deviceId in bannedDeviceIds) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Rejected kicked/banned device $deviceId")
+            return Result.failure(SecurityException("Device was removed from session by Host"))
+        }
+        if (activeSessionId.isBlank() || sessionId != activeSessionId) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Rejected resume for inactive/mismatched session '$sessionId'")
+            return Result.failure(SecurityException("Session ended or mismatched"))
+        }
+        if (!isDeviceAllowlisted(deviceId)) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Rejected non-allowlisted device $deviceId")
+            return Result.failure(SecurityException("Device is not allowlisted"))
+        }
+        val cleanNonce = nonceHex.trim().lowercase(Locale.ROOT)
+        if (cleanNonce.length < 16 || signatureHex.isBlank()) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Missing or malformed resume proof from $deviceId")
+            return Result.failure(SecurityException("Missing resume nonce or signature"))
+        }
+        val nowMs = clockEpochMsProvider()
+        if (abs(nowMs - timestampMs) > 60_000L) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Expired PAIR_RESUME timestamp from $deviceId")
+            return Result.failure(SecurityException("Resume timestamp expired"))
+        }
+        if (msgEpoch < 1 || msgEpoch > currentEpoch) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Invalid PAIR_RESUME epoch $msgEpoch (active=$currentEpoch)")
+            return Result.failure(SecurityException("Invalid resume epoch"))
+        }
+        val minEpoch = lastResumeEpochByDevice[deviceId] ?: 1
+        if (msgEpoch < minEpoch) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Rejected stale PAIR_RESUME epoch $msgEpoch < $minEpoch from $deviceId")
+            return Result.failure(SecurityException("Stale resume epoch"))
+        }
+
+        val deviceNonces = usedResumeNonces.getOrPut(deviceId) { HashMap() }
+        deviceNonces.entries.removeIf { abs(nowMs - it.value) > 120_000L }
+        if (cleanNonce in deviceNonces) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME_REPLAY", "Blocked replayed PAIR_RESUME nonce from $deviceId")
+            return Result.failure(SecurityException("Replayed PAIR_RESUME nonce"))
+        }
+
+        val challengeText = "$sessionId|$deviceId|$msgEpoch|$timestampMs|$nonceHex"
+        if (!verifyAllowlistedPeerSignature(deviceId, challengeText, signatureHex)) {
+            MisuLogger.logSecurity(false, "PAIR_RESUME", "Invalid ECDSA signature in PAIR_RESUME from $deviceId")
+            return Result.failure(SecurityException("Invalid PAIR_RESUME signature"))
+        }
+
+        deviceNonces[cleanNonce] = timestampMs
+        lastResumeEpochByDevice[deviceId] = msgEpoch
+        peerSequenceCounters.remove(deviceId)
+        MisuLogger.logSecurity(true, "PAIR_RESUME", "Verified signed PAIR_RESUME for $deviceId (epoch=$msgEpoch)")
+        return Result.success(Unit)
+    }
+
+    /**
      * Kicks a device, revokes its public key from the allowlist, adds it to bannedDeviceIds,
      * and immediately rotates the HKDF session key and epoch (§7.6).
      */
@@ -734,6 +813,8 @@ class ClosedSessionSecurityManager(
         allowlistedPublicKeys.remove(deviceId)
         bannedDeviceIds.add(deviceId)
         peerSequenceCounters.remove(deviceId)
+        usedResumeNonces.remove(deviceId)
+        lastResumeEpochByDevice.remove(deviceId)
         val newEpoch = rotateSessionKeyNow()
         MisuLogger.logSecurity(true, "KICK_ROTATE", "Kicked $deviceId and rotated HKDF session key to epoch $newEpoch")
         return newEpoch
@@ -891,6 +972,7 @@ class ClosedSessionSecurityManager(
         hkdfSalt.fill(0)
         srpSalt.fill(0)
         srpVerifier = null
+        activeSessionId = ""
         activeQrPayload = null
         activePakePin = ""
         failedPinAttempts = 0
@@ -901,6 +983,8 @@ class ClosedSessionSecurityManager(
         allowlistedPublicKeys.clear()
         bannedDeviceIds.clear()
         peerSequenceCounters.clear()
+        usedResumeNonces.clear()
+        lastResumeEpochByDevice.clear()
         ipHandshakeHistory.clear()
         MisuLogger.logSecurity(true, "KEY_WIPE", "Zeroed all session keys, SRP verifiers, and allowlists")
     }

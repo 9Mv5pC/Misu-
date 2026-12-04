@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -171,22 +173,47 @@ fun DebugScreen(
                                 value = String.format(Locale.US, "%.3fx (%s)", sessionState.playbackSpeed, syncBand)
                             )
 
-                            if (sessionState.role == SessionRole.CLIENT) {
+                            if (sessionState.role != SessionRole.NONE) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 FilledTonalButton(
                                     onClick = onTriggerClockSync,
+                                    enabled = !sessionState.isSyncingClock,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
                                         .testTag("debug_resync_clock_button"),
                                     shape = RoundedCornerShape(16.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Sync,
-                                        contentDescription = null
-                                    )
+                                    if (sessionState.isSyncingClock) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Sync,
+                                            contentDescription = null
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text(text = stringResource(R.string.debug_force_resync))
+                                    Text(
+                                        text = if (sessionState.isSyncingClock) {
+                                            stringResource(R.string.player_syncing_button)
+                                        } else {
+                                            stringResource(R.string.debug_force_resync)
+                                        }
+                                    )
+                                }
+                                sessionState.lastManualSyncErrorMs?.let { errMs ->
+                                    Text(
+                                        text = stringResource(
+                                            R.string.player_sync_result,
+                                            errMs,
+                                            sessionState.lastManualSyncRttMs ?: sessionState.minRttMs
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
                                 }
                             }
                         }

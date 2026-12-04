@@ -586,7 +586,11 @@ fun HostScreen(
 
                 // 5. Primary Action: Start Playing (enabled when track is loaded & approved peers are READY)
                 val waitingForPeers = sessionState.currentTrack != null &&
-                    sessionState.connectedPeers.any { it.phase != ProtocolPhase.READY }
+                    sessionState.connectedPeers.any {
+                        it.phase != ProtocolPhase.READY &&
+                            it.phase != ProtocolPhase.PLAYING &&
+                            it.phase != ProtocolPhase.PAUSED
+                    }
                 if (waitingForPeers) {
                     Text(
                         text = stringResource(id = R.string.host_waiting_for_ready),

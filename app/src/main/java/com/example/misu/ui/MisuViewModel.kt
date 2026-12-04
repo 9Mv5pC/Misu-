@@ -15,6 +15,7 @@ import com.example.misu.data.SettingsRepository
 import com.example.misu.model.AppLanguage
 import com.example.misu.model.PairingRequest
 import com.example.misu.model.QrPairingPayload
+import com.example.misu.model.RepeatMode
 import com.example.misu.model.SessionState
 import com.example.misu.model.ThemePreference
 import com.example.misu.player.MisuPlaybackService
@@ -87,6 +88,7 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
                     activeOrchestrator = serviceOrchestrator
                     serviceOrchestrator.sessionState.collect { state ->
                         _sessionState.value = state
+                        _volumeFraction.value = state.syncedVolumeFraction
                     }
                 }
         }
@@ -131,6 +133,11 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setDeviceVolumeFraction(fraction: Float) {
         val clamped = fraction.coerceIn(0f, 1f)
+        val current = activeOrchestrator ?: MisuPlaybackService.sharedOrchestratorFlow.value
+        if (current != null) {
+            current.setDeviceOrHostVolumeFraction(clamped)
+            return
+        }
         val am = audioManager
         if (am == null) {
             _volumeFraction.value = clamped
@@ -138,8 +145,8 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
         }
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val target = (clamped * max).toInt().coerceIn(0, max)
-        val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-        if (target != current) {
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (target != cur) {
             runCatching {
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
             }
@@ -166,6 +173,9 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
     fun hostSeekSynchronized(positionMs: Long) = withOrchestrator { it.hostSeekSynchronized(positionMs) }
     fun hostSkipPrevious() = withOrchestrator { it.hostSkipPreviousOrRestart() }
     fun hostSkipNext() = withOrchestrator { it.hostSkipNext() }
+    fun hostCycleRepeatMode() = withOrchestrator { it.hostCycleRepeatMode() }
+    fun hostSetRepeatMode(mode: RepeatMode) = withOrchestrator { it.hostSetRepeatMode(mode) }
+    fun triggerManualSync() = withOrchestrator { it.triggerManualSync() }
     fun endOrLeaveSession() = withOrchestrator { it.endOrLeaveSession() }
 
     // Client Join actions
@@ -174,7 +184,7 @@ class MisuViewModel(application: Application) : AndroidViewModel(application) {
     fun joinSessionWithQr(qr: QrPairingPayload) = withOrchestrator { it.joinSessionWithQr(qr) }
     fun joinSessionWithManualPin(hostIp: String, port: Int, pin: String) =
         withOrchestrator { it.joinSessionWithManualPin(hostIp, port, pin) }
-    fun runClientClockSyncBurst() = withOrchestrator { it.startClientClockSyncBurst() }
+    fun runClientClockSyncBurst() = withOrchestrator { it.triggerManualSync() }
 
     // Settings actions
     fun setLatencyOffsetMs(offsetMs: Int) {

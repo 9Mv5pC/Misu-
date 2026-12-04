@@ -11,6 +11,8 @@
     <string name="home_join_desc">হোস্টের QR স্ক্যান করুন বা ৬ ডিজিট পিন দিয়ে গান নামিয়ে একসাথে প্লে করুন</string>
     <string name="home_active_session_banner">চলমান সেশন (%1$s)</string>
     <string name="home_open_player">প্লেয়ার খুলুন</string>
+    <string name="home_reconnecting_to_host">%1$s-এর সাথে পুনঃসংযোগ হচ্ছে</string>
+    <string name="home_reconnecting_desc">সংরক্ষিত এনক্রিপ্টেড সেশন স্বয়ংক্রিয়ভাবে চালু হচ্ছে...</string>
     <string name="home_debug_hint_toast">ডিবাগ খুলতে আরও %1$d বার ট্যাপ করুন</string>
 
     <!-- Host Screen -->
@@ -73,6 +75,15 @@
     <string name="player_devices_chip">%1$dটি ফোন</string>
     <string name="player_client_disabled_notice">সব ফোনের সিঙ্ক ঠিক রাখতে প্লেব্যাক কন্ট্রোল কেবল হোস্ট ফোন থেকে নিয়ন্ত্রিত হয়।</string>
     <string name="player_volume_label">ফোনের ভলিউম</string>
+    <string name="player_volume_host_controlled">হোস্টের ভলিউম (%1$d%%)</string>
+    <string name="player_volume_percent">%1$d%%</string>
+    <string name="player_repeat_off">রিপিট: বন্ধ</string>
+    <string name="player_repeat_one">রিপিট: এক গান</string>
+    <string name="player_repeat_all">রিপিট: সব গান</string>
+    <string name="player_sync_button">সিঙ্ক</string>
+    <string name="player_syncing_button">সিঙ্ক হচ্ছে...</string>
+    <string name="player_sync_result">সিঙ্ক এরর: %1$+.1f ms (RTT %2$.1f ms)</string>
+    <string name="player_reconnecting_banner">%1$s-এর সাথে পুনঃসংযোগ হচ্ছে...</string>
     <string name="player_end_session">সেশন শেষ করুন</string>
     <string name="player_leave_session">সেশন ছাড়ুন</string>
     <string name="player_end_confirm_title">সেশন বন্ধ করবেন?</string>
